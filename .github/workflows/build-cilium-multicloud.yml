@@ -11,7 +11,18 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      TCR_REGISTRY: ${{ vars.TCR_REGISTRY || 'krccr.ccs.tencentyun.com' }}
+      TCR_NAMESPACE: ${{ vars.TCR_NAMESPACE || 'yimtune' }}
+      DOCKER_IMAGE_TAG: ${{ inputs.image_tag || 'multicloud-dev' }}
     steps:
+      - name: Validate image tag
+        run: |
+          if [[ ! "$DOCKER_IMAGE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
+            echo "::error::Invalid image tag"
+            exit 1
+          fi
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -31,11 +42,17 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and push
+      - name: Log in to Tencent Cloud Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.TCR_REGISTRY }}
+          username: ${{ secrets.TCR_USERNAME }}
+          password: ${{ secrets.TCR_PASSWORD }}
+
+      - name: Build and push to Docker Hub and TCR
         env:
-          DOCKER_IMAGE_TAG: ${{ github.event.inputs.image_tag }}
           DOCKER_DEV_ACCOUNT: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKER_REGISTRY: docker.io
-          DOCKER_FLAGS: --push
         run: |
+          export DOCKER_FLAGS="--push --tag $TCR_REGISTRY/$TCR_NAMESPACE/cilium:$DOCKER_IMAGE_TAG"
           make docker-cilium-image

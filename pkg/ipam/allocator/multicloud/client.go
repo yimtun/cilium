@@ -47,6 +47,8 @@ func newCloudClient(ctx context.Context, key ClientKey) (CloudAPI, error) {
 		return newGCPClient(key)
 	case mcMeta.CloudProviderAzure:
 		return newAzureClient(key)
+	case mcMeta.CloudProviderOpenStack:
+		return newOpenStackClient(key)
 	default:
 		return nil, fmt.Errorf("unknown cloud provider %q", key.CloudProvider)
 	}

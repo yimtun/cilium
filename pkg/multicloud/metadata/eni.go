@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"net"
 	"strings"
+
+	"github.com/vishvananda/netlink"
 )
 
 // LookupIPInfo returns the MAC address and subnet CIDR for the given IP on this instance.
@@ -24,6 +26,8 @@ func LookupIPInfo(ctx context.Context, cloudProvider, ipStr string) (mac, subnet
 		return gcpLookupIPInfo(ctx, ipStr)
 	case CloudProviderAzure:
 		return azureLookupIPInfo(ctx, ipStr)
+	case CloudProviderOpenStack:
+		return openstackLookupIPInfo(ipStr)
 	default:
 		return "", "", fmt.Errorf("unsupported cloud provider: %s", cloudProvider)
 	}
@@ -157,6 +161,8 @@ func GetInterfacePrimaryIP(ctx context.Context, cloudProvider, mac string) (stri
 		return gcpGetInterfacePrimaryIP(ctx, mac)
 	case CloudProviderAzure:
 		return azureGetInterfacePrimaryIP(ctx, mac)
+	case CloudProviderOpenStack:
+		return openstackGetInterfacePrimaryIP(mac)
 	default:
 		return "", fmt.Errorf("unsupported cloud provider: %s", cloudProvider)
 	}
@@ -180,7 +186,97 @@ func GetPrimaryMAC(ctx context.Context, cloudProvider string) (string, error) {
 		return strings.TrimSpace(raw), err
 	case CloudProviderAzure:
 		return azureGetPrimaryMAC(ctx)
+	case CloudProviderOpenStack:
+		return openstackGetPrimaryMAC()
 	default:
 		return "", fmt.Errorf("unsupported cloud provider: %s", cloudProvider)
 	}
+}
+
+// openstackLookupIPInfo returns the MAC and subnet CIDR of the local interface
+// whose IPv4 subnet contains ipStr. Pod addresses are additional fixed_ips on
+// the same Neutron port and subnet as the node address. The guest configures
+// its own address on the interface, so match the subnet to locate the port.
+func openstackLookupIPInfo(ipStr string) (string, string, error) {
+	target := net.ParseIP(ipStr)
+	if target == nil {
+		return "", "", fmt.Errorf("openstack: invalid IP %s", ipStr)
+	}
+
+	links, err := netlink.LinkList()
+	if err != nil {
+		return "", "", fmt.Errorf("openstack: list links: %w", err)
+	}
+	for _, link := range links {
+		attrs := link.Attrs()
+		if attrs.Flags&net.FlagLoopback != 0 || link.Type() != "device" {
+			continue
+		}
+		addrs, err := netlink.AddrList(link, netlink.FAMILY_V4)
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			if addr.IPNet == nil || !addr.IPNet.Contains(target) {
+				continue
+			}
+			subnet := &net.IPNet{
+				IP:   addr.IPNet.IP.Mask(addr.IPNet.Mask),
+				Mask: addr.IPNet.Mask,
+			}
+			return attrs.HardwareAddr.String(), subnet.String(), nil
+		}
+	}
+	// Reaching here means the pod address sits outside every subnet the node has
+	// an interface in - pods drawing from their own subnet, which secondary-IP
+	// mode does not support: all pod addresses are fixed_ips on the node's own
+	// port and share its MAC and subnet.
+	return "", "", fmt.Errorf("openstack: no local interface holds a subnet containing %s; "+
+		"pod addresses must come from the node's own subnet in secondary-IP mode", ipStr)
+}
+
+// openstackGetInterfacePrimaryIP returns the first IPv4 address configured on
+// the interface with the given MAC.
+func openstackGetInterfacePrimaryIP(mac string) (string, error) {
+	want := strings.ToLower(strings.TrimSpace(mac))
+
+	links, err := netlink.LinkList()
+	if err != nil {
+		return "", fmt.Errorf("openstack: list links: %w", err)
+	}
+	for _, link := range links {
+		attrs := link.Attrs()
+		if strings.ToLower(attrs.HardwareAddr.String()) != want {
+			continue
+		}
+		addrs, err := netlink.AddrList(link, netlink.FAMILY_V4)
+		if err != nil {
+			return "", fmt.Errorf("openstack: list addresses of %s: %w", attrs.Name, err)
+		}
+		if len(addrs) == 0 {
+			return "", fmt.Errorf("openstack: no IPv4 address on %s", attrs.Name)
+		}
+		return addrs[0].IP.String(), nil
+	}
+	return "", fmt.Errorf("openstack: no interface with MAC %s", mac)
+}
+
+// openstackGetPrimaryMAC returns the MAC of the interface carrying the default
+// route, which is the node's primary port.
+func openstackGetPrimaryMAC() (string, error) {
+	routes, err := netlink.RouteList(nil, netlink.FAMILY_V4)
+	if err != nil {
+		return "", fmt.Errorf("openstack: list routes: %w", err)
+	}
+	for _, route := range routes {
+		if route.Dst != nil || route.Gw == nil || route.LinkIndex == 0 {
+			continue
+		}
+		link, err := netlink.LinkByIndex(route.LinkIndex)
+		if err != nil {
+			continue
+		}
+		return link.Attrs().HardwareAddr.String(), nil
+	}
+	return "", fmt.Errorf("openstack: no default route found")
 }

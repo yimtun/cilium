@@ -21,12 +21,13 @@ const (
 )
 
 const (
-	CloudProviderTencent = "tencentcloud"
-	CloudProviderAliyun  = "alibabacloud"
-	CloudProviderAWS     = "aws"
-	CloudProviderGCP     = "gcp"
-	CloudProviderAzure   = "azure"
-	CloudProviderUnknown = "unknown"
+	CloudProviderTencent   = "tencentcloud"
+	CloudProviderAliyun    = "alibabacloud"
+	CloudProviderAWS       = "aws"
+	CloudProviderGCP       = "gcp"
+	CloudProviderAzure     = "azure"
+	CloudProviderOpenStack = "openstack"
+	CloudProviderUnknown   = "unknown"
 )
 
 // InstanceMetadata holds cloud instance information needed for multicloud IPAM.
@@ -47,6 +48,11 @@ type cloudProvider interface {
 var providers = []cloudProvider{
 	&tencentProvider{},
 	&alibabaProvider{},
+	// Ahead of awsProvider: OpenStack serves the EC2-compatible metadata paths
+	// too. awsProvider keys off the "Server: ec2ws" header, which OpenStack does
+	// not send, so it would not actually misfire - but the list is walked in
+	// order and probing the real provider first avoids relying on that.
+	&openstackProvider{},
 	&awsProvider{},
 	&gcpProvider{},
 	&azureProvider{},

@@ -28,6 +28,13 @@ func (t *tencentProvider) getInstanceMetadata(ctx context.Context) (InstanceMeta
 	if err != nil {
 		return InstanceMetadata{}, fmt.Errorf("instance-id: %w", err)
 	}
+	instanceType, err := httpGet(ctx, tcBase+"/instance/instance-type", nil)
+	if err != nil {
+		return InstanceMetadata{}, fmt.Errorf("instance/instance-type: %w", err)
+	}
+	if instanceType == "" {
+		return InstanceMetadata{}, fmt.Errorf("empty Tencent Cloud instance type")
+	}
 	region, err := httpGet(ctx, tcBase+"/placement/region", nil)
 	if err != nil {
 		return InstanceMetadata{}, fmt.Errorf("region: %w", err)
@@ -45,9 +52,10 @@ func (t *tencentProvider) getInstanceMetadata(ctx context.Context) (InstanceMeta
 		return InstanceMetadata{}, fmt.Errorf("subnet-id: %w", err)
 	}
 	return InstanceMetadata{
-		InstanceID: instanceID,
-		Region:     region,
-		VPCID:      vpcID,
-		SubnetID:   subnetID,
+		InstanceID:   instanceID,
+		InstanceType: instanceType,
+		Region:       region,
+		VPCID:        vpcID,
+		SubnetID:     subnetID,
 	}, nil
 }

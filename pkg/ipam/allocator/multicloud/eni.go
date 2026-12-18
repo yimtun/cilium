@@ -8,6 +8,7 @@ import ipamTypes "github.com/cilium/cilium/pkg/ipam/types"
 // ENI represents a cloud network interface with its allocated private IPs.
 type ENI struct {
 	NetworkInterfaceID string
+	Primary            bool
 	PrivateIPAddresses []PrivateIP
 	SecurityGroups     []string
 }

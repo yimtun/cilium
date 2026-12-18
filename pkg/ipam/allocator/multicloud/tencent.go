@@ -40,6 +40,14 @@ func newTencentClient(key ClientKey) (CloudAPI, error) {
 	return &tencentClient{vpcClient: vpcClient}, nil
 }
 
+// Keep both kinds of ENI in the regional cache. The node selects one kind
+// using its reported instance type, even when different models share a client.
+func isTencentNodeENI(iface *tcVpc.NetworkInterface) bool {
+	return iface.NetworkInterfaceId != nil && *iface.NetworkInterfaceId != "" &&
+		((iface.Primary != nil && *iface.Primary) ||
+			(iface.NetworkInterfaceName != nil && *iface.NetworkInterfaceName == "cilium-eni"))
+}
+
 func (c *tencentClient) GetInstances(ctx context.Context) (*ipamTypes.InstanceMap, error) {
 	instances := ipamTypes.NewInstanceMap()
 	ifaces, err := c.describeNetworkInterfaces(ctx, nil)
@@ -50,7 +58,7 @@ func (c *tencentClient) GetInstances(ctx context.Context) (*ipamTypes.InstanceMa
 		if iface.Attachment == nil || iface.Attachment.InstanceId == nil {
 			continue
 		}
-		if iface.NetworkInterfaceName == nil || *iface.NetworkInterfaceName != "cilium-eni" {
+		if !isTencentNodeENI(iface) {
 			continue
 		}
 		instanceID := *iface.Attachment.InstanceId
@@ -66,7 +74,7 @@ func (c *tencentClient) GetInstance(ctx context.Context, instanceID string) (*ip
 		return nil, err
 	}
 	for _, iface := range ifaces {
-		if iface.NetworkInterfaceName == nil || *iface.NetworkInterfaceName != "cilium-eni" {
+		if !isTencentNodeENI(iface) {
 			continue
 		}
 		eni := parseTencentENI(iface)
@@ -231,11 +239,20 @@ func (c *tencentClient) describeNetworkInterfaces(ctx context.Context, eniIDs []
 	for i := range eniIDs {
 		req.NetworkInterfaceIds = append(req.NetworkInterfaceIds, &eniIDs[i])
 	}
-	resp, err := c.vpcClient.DescribeNetworkInterfaces(req)
-	if err != nil {
-		return nil, err
+	var interfaces []*tcVpc.NetworkInterface
+	for {
+		resp, err := c.vpcClient.DescribeNetworkInterfacesWithContext(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		page := resp.Response.NetworkInterfaceSet
+		interfaces = append(interfaces, page...)
+		if len(eniIDs) != 0 || len(page) == 0 || resp.Response.TotalCount == nil ||
+			uint64(len(interfaces)) >= *resp.Response.TotalCount {
+			return interfaces, nil
+		}
+		req.Offset = uint64Ptr(uint64(len(interfaces)))
 	}
-	return resp.Response.NetworkInterfaceSet, nil
 }
 
 func (c *tencentClient) describeNetworkInterfacesByInstance(ctx context.Context, instanceID string) ([]*tcVpc.NetworkInterface, error) {
@@ -252,12 +269,18 @@ func (c *tencentClient) describeNetworkInterfacesByInstance(ctx context.Context,
 }
 
 func parseTencentENI(iface *tcVpc.NetworkInterface) *ENI {
-	eni := &ENI{}
+	eni := &ENI{Primary: iface.Primary != nil && *iface.Primary}
 	if iface.NetworkInterfaceId != nil {
 		eni.NetworkInterfaceID = *iface.NetworkInterfaceId
 	}
 	for _, ip := range iface.PrivateIpAddressSet {
 		if ip == nil || ip.PrivateIpAddress == nil {
+			continue
+		}
+		// On a shared primary ENI, never offer an address with unknown
+		// ownership or a separately associated public IP.
+		if eni.Primary && (ip.Primary == nil || (ip.AddressId != nil && *ip.AddressId != "") ||
+			(ip.PublicIpAddress != nil && *ip.PublicIpAddress != "")) {
 			continue
 		}
 		primary := ip.Primary != nil && *ip.Primary

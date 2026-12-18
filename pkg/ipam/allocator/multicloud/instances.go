@@ -63,13 +63,21 @@ func (m *InstancesManager) CreateNode(obj *v2.CiliumNode, node *ipam.Node) ipam.
 	m.nodeToKey[obj.InstanceID()] = key
 	m.mutex.Unlock()
 
-	return &Node{
+	nodeOps := &Node{
 		logger:     m.logger,
 		k8sObj:     obj,
 		manager:    m,
 		instanceID: obj.InstanceID(),
 		clientKey:  key,
 	}
+	// The initial instance sync can run before nodeToKey is populated.
+	// Discover an existing primary ENI before the first pool calculation.
+	if nodeOps.usesPrimaryENI() && obj.InstanceID() != "" && !m.HasInstance(obj.InstanceID()) {
+		if _, err := m.InstanceSync(context.Background(), obj.InstanceID()); err != nil {
+			m.logger.Warn("Unable to discover primary ENI", logfields.NodeName, obj.Name, logfields.Error, err)
+		}
+	}
+	return nodeOps
 }
 
 // GetPoolQuota returns available IPs per subnet pool (not used in ENI mode).

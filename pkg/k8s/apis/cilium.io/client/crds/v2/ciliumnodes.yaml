@@ -431,6 +431,10 @@ spec:
                     description: CloudProvider is the detected cloud provider (tencentcloud,
                       aws, alibabacloud).
                     type: string
+                  instance-type:
+                    description: InstanceType is the cloud provider's instance type,
+                      if reported.
+                    type: string
                   region:
                     description: Region is the cloud region where the node resides.
                     type: string

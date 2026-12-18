@@ -8,6 +8,11 @@ type Spec struct {
 	// +kubebuilder:validation:Optional
 	CloudProvider string `json:"cloud-provider,omitempty"`
 
+	// InstanceType is the cloud provider's instance type, if reported.
+	//
+	// +kubebuilder:validation:Optional
+	InstanceType string `json:"instance-type,omitempty"`
+
 	// Region is the cloud region where the node resides.
 	//
 	// +kubebuilder:validation:Optional

@@ -608,6 +608,7 @@ func (n *NodeDiscovery) mutateNodeResource(ctx context.Context, nodeResource *ci
 		nodeResource.Spec.InstanceID = meta.InstanceID
 		nodeResource.Spec.MultiCloud = multiCloudTypes.Spec{
 			CloudProvider: meta.CloudProvider,
+			InstanceType:  meta.InstanceType,
 			Region:        meta.Region,
 			VPCID:         meta.VPCID,
 			SubnetID:      meta.SubnetID,

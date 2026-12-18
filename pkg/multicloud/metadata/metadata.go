@@ -34,6 +34,7 @@ const (
 type InstanceMetadata struct {
 	CloudProvider string
 	InstanceID    string
+	InstanceType  string
 	Region        string
 	VPCID         string
 	SubnetID      string // eth0 subnet; vswitch-id for Alibaba

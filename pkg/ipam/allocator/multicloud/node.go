@@ -26,7 +26,6 @@ const (
 
 // Node represents a single cloud VM node and implements ipam.NodeOperations.
 type Node struct {
-	logger     *slog.Logger
 	k8sObj     *v2.CiliumNode
 	manager    *InstancesManager
 	instanceID string
@@ -46,27 +45,6 @@ func (n *Node) UpdatedNode(obj *v2.CiliumNode) {
 			delete(n.pending, ip)
 		}
 	}
-
-	// If the clientKey was created before the agent wrote cloud metadata,
-	// pick it up now so subsequent operations use the correct cloud client.
-	if n.clientKey.CloudProvider == "" && obj.Spec.MultiCloud.CloudProvider != "" {
-		newKey := ClientKey{
-			CloudProvider: obj.Spec.MultiCloud.CloudProvider,
-			Region:        obj.Spec.MultiCloud.Region,
-		}
-		n.clientKey = newKey
-		n.manager.mutex.Lock()
-		n.manager.nodeToKey[n.instanceID] = newKey
-		n.manager.mutex.Unlock()
-		if _, err := n.manager.allocator.getOrCreateClient(context.Background(), newKey); err != nil {
-			n.logger.Warn("Failed to initialise cloud client after node update",
-				"nodeName", obj.Name,
-				"cloudProvider", newKey.CloudProvider,
-				"region", newKey.Region,
-				"error", err,
-			)
-		}
-	}
 }
 
 func (n *Node) PopulateStatusFields(resource *v2.CiliumNode) {}
@@ -79,16 +57,17 @@ func (n *Node) usesPrimaryENI() bool {
 
 // forEachENI visits the interfaces used for Pod addresses on this node.
 // Caller must hold n.mutex. The primary ENI may also carry non-Cilium IPs.
-func (n *Node) forEachENI(visit func(*ENI)) {
-	// An empty key asks InstanceMap to iterate over every instance.
-	if n.instanceID == "" {
-		return
+func (n *Node) forEachENI(visit func(*ENI)) error {
+	instances, err := n.manager.snapshot(n.k8sObj)
+	if err != nil {
+		return err
+	}
+	if !instances.Exists(n.instanceID) {
+		// Some providers list only secondary ENIs. New nodes may have none.
+		return nil
 	}
 	primary := n.usesPrimaryENI()
-	n.manager.mutex.RLock()
-	instances := n.manager.instances
-	n.manager.mutex.RUnlock()
-	instances.ForeachInterface(n.instanceID, func(_, _ string, rev ipamTypes.InterfaceRevision) error {
+	return instances.ForeachInterface(n.instanceID, func(_, _ string, rev ipamTypes.InterfaceRevision) error {
 		if e, ok := rev.Resource.(*ENI); ok && e.Primary == primary {
 			visit(e)
 		}
@@ -110,14 +89,14 @@ func (n *Node) managesIP(e *ENI, ip PrivateIP) bool {
 
 // getSecurityGroupsFromCache returns security groups from an existing cilium-eni
 // in the instance cache, avoiding a cloud API call on subsequent ENI creations.
-func (n *Node) getSecurityGroupsFromCache() []string {
+func (n *Node) getSecurityGroupsFromCache() ([]string, error) {
 	var sgs []string
-	n.forEachENI(func(e *ENI) {
+	err := n.forEachENI(func(e *ENI) {
 		if len(e.SecurityGroups) > 0 {
 			sgs = e.SecurityGroups
 		}
 	})
-	return sgs
+	return sgs, err
 }
 
 // getInternalIP returns the node's primary private IP from the CiliumNode addresses.
@@ -138,8 +117,11 @@ func (n *Node) CreateInterface(ctx context.Context, allocation *ipam.AllocationA
 		return 0, "", fmt.Errorf("cannot create a secondary ENI in primary ENI mode")
 	}
 	key, obj := n.clientKey, n.k8sObj
-	securityGroups := n.getSecurityGroupsFromCache()
+	securityGroups, err := n.getSecurityGroupsFromCache()
 	n.mutex.RUnlock()
+	if err != nil {
+		return 0, "", err
+	}
 
 	client, err := n.manager.allocator.getOrCreateClient(ctx, key)
 	if err != nil {
@@ -181,7 +163,7 @@ func (n *Node) ResyncInterfacesAndIPs(ctx context.Context, scopedLog *slog.Logge
 	defer n.mutex.RUnlock()
 	available := ipamTypes.AllocationMap{}
 	found := false
-	n.forEachENI(func(e *ENI) {
+	err := n.forEachENI(func(e *ENI) {
 		found = true
 		for _, ip := range e.PrivateIPAddresses {
 			if n.managesIP(e, ip) {
@@ -189,6 +171,9 @@ func (n *Node) ResyncInterfacesAndIPs(ctx context.Context, scopedLog *slog.Logge
 			}
 		}
 	})
+	if err != nil {
+		return nil, stats.InterfaceStats{}, err
+	}
 	if n.usesPrimaryENI() && !found {
 		return nil, stats.InterfaceStats{}, fmt.Errorf("primary ENI not found for %s", n.instanceID)
 	}
@@ -206,7 +191,7 @@ func (n *Node) PrepareIPAllocation(scopedLog *slog.Logger) (*ipam.AllocationActi
 		return a, nil
 	}
 	eniCount := 0
-	n.forEachENI(func(e *ENI) {
+	err := n.forEachENI(func(e *ENI) {
 		eniCount++
 		available := maxSecondaryIPsPerENI
 		for _, ip := range e.PrivateIPAddresses {
@@ -219,6 +204,9 @@ func (n *Node) PrepareIPAllocation(scopedLog *slog.Logger) (*ipam.AllocationActi
 			a.IPv4.AvailableForAllocation = available
 		}
 	})
+	if err != nil {
+		return nil, err
+	}
 
 	if !n.usesPrimaryENI() && a.InterfaceID == "" && eniCount < maxSecondaryENIsPerInstance {
 		a.EmptyInterfaceSlots = 1
@@ -226,12 +214,22 @@ func (n *Node) PrepareIPAllocation(scopedLog *slog.Logger) (*ipam.AllocationActi
 	return a, nil
 }
 
+// Recheck readiness when executing an action planned before a failed refresh.
+func (n *Node) ipClient(ctx context.Context) (CloudAPI, bool, error) {
+	n.mutex.RLock()
+	primary := n.usesPrimaryENI()
+	_, err := n.manager.snapshot(n.k8sObj)
+	n.mutex.RUnlock()
+	if err != nil {
+		return nil, false, err
+	}
+	client, err := n.manager.allocator.getOrCreateClient(ctx, n.clientKey)
+	return client, primary, err
+}
+
 // AllocateIPs assigns secondary IPs to an existing ENI.
 func (n *Node) AllocateIPs(ctx context.Context, a *ipam.AllocationAction) error {
-	n.mutex.RLock()
-	key, primary := n.clientKey, n.usesPrimaryENI()
-	n.mutex.RUnlock()
-	client, err := n.manager.allocator.getOrCreateClient(ctx, key)
+	client, primary, err := n.ipClient(ctx)
 	if err != nil {
 		return err
 	}
@@ -269,7 +267,7 @@ func (n *Node) PrepareIPRelease(excessIPs int, scopedLog *slog.Logger) *ipam.Rel
 	n.mutex.RLock()
 	defer n.mutex.RUnlock()
 
-	n.forEachENI(func(e *ENI) {
+	err := n.forEachENI(func(e *ENI) {
 		// The cloud API releases addresses from one interface per request.
 		if r.InterfaceID != "" {
 			return
@@ -284,15 +282,15 @@ func (n *Node) PrepareIPRelease(excessIPs int, scopedLog *slog.Logger) *ipam.Rel
 			}
 		}
 	})
+	if err != nil {
+		return &ipam.ReleaseAction{}
+	}
 	return r
 }
 
 // ReleaseIPs releases secondary IPs from an ENI.
 func (n *Node) ReleaseIPs(ctx context.Context, r *ipam.ReleaseAction) error {
-	n.mutex.RLock()
-	key, primary := n.clientKey, n.usesPrimaryENI()
-	n.mutex.RUnlock()
-	client, err := n.manager.allocator.getOrCreateClient(ctx, key)
+	client, primary, err := n.ipClient(ctx)
 	if err != nil {
 		return err
 	}

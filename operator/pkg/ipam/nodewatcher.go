@@ -40,7 +40,9 @@ func newNodeWatcherJobFactory(
 				}
 				operatorWatchers.PodStore = podStore.CacheStore()
 
-				withResync := daemonCfg.IPAM == ipamOption.IPAMClusterPool || daemonCfg.IPAM == ipamOption.IPAMMultiPool
+				withResync := daemonCfg.IPAM == ipamOption.IPAMClusterPool ||
+					daemonCfg.IPAM == ipamOption.IPAMMultiPool ||
+					daemonCfg.IPAM == ipamOption.IPAMMultiCloud
 				watchCiliumNodes(ctx, ciliumNodes, nm, withResync)
 
 				return nil
@@ -66,13 +68,8 @@ func watchCiliumNodes(ctx context.Context, ciliumNodes resource.Resource[*cilium
 			handler.Delete(ev.Object)
 
 		case resource.Sync:
-			// We don't want CiliumNodes that don't have podCIDRs to be
-			// allocated with a podCIDR already being used by another node.
-			// For this reason we will call Resync after all CiliumNodes are
-			// synced with the operator to signal the node manager, since it
-			// knows all podCIDRs that are currently set in the cluster, that
-			// it can allocate podCIDRs for the nodes that don't have a podCIDR
-			// set.
+			// Pool allocators need all existing PodCIDRs before allocation.
+			// Multicloud uses the initial list to discover ENIs by region.
 			if withResync {
 				handler.Resync(ctx, time.Time{})
 			}

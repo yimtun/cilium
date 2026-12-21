@@ -12,13 +12,15 @@ import (
 	"github.com/cilium/cilium/pkg/ipam"
 	"github.com/cilium/cilium/pkg/ipam/allocator"
 	ipamMetrics "github.com/cilium/cilium/pkg/ipam/metrics"
+	v2 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2"
 	"github.com/cilium/cilium/pkg/logging/logfields"
+	"github.com/cilium/cilium/pkg/time"
 )
 
 var subsysLogAttr = []any{logfields.LogSubsys, "ipam-allocator-multicloud"}
 
 // AllocatorMultiCloud implements the IPAM allocator for IPAMMultiCloud mode.
-// It maintains one CloudAPI client per (cloudProvider, region, vpcID) tuple,
+// It maintains one CloudAPI client per (cloudProvider, region) pair,
 // created lazily as CiliumNodes appear.
 type AllocatorMultiCloud struct {
 	ParallelAllocWorkers int64
@@ -47,7 +49,7 @@ func (a *AllocatorMultiCloud) Start(ctx context.Context, getterUpdater ipam.Cili
 	nodeManager, err := ipam.NewNodeManager(
 		a.logger,
 		instancesManager,
-		getterUpdater,
+		&nodeUpdater{CiliumNodeGetterUpdater: getterUpdater, instances: instancesManager},
 		metrics,
 		a.ParallelAllocWorkers,
 		true,
@@ -61,7 +63,90 @@ func (a *AllocatorMultiCloud) Start(ctx context.Context, getterUpdater ipam.Cili
 	if err := nodeManager.Start(ctx); err != nil {
 		return nil, err
 	}
-	return nodeManager, nil
+	return &nodeHandler{
+		NodeManager: nodeManager,
+		instances:   instancesManager,
+		initial:     make(map[string]*v2.CiliumNode),
+	}, nil
+}
+
+// The node watcher delivers events serially. Buffer its initial list until
+// resource.Sync so the first pool calculation can use one snapshot per region.
+type nodeHandler struct {
+	*ipam.NodeManager
+	instances *InstancesManager
+	initial   map[string]*v2.CiliumNode
+}
+
+func (h *nodeHandler) Upsert(obj *v2.CiliumNode) {
+	key, valid := clientKeyFor(obj)
+	if h.initial != nil {
+		if valid {
+			h.initial[obj.Name] = obj
+		} else {
+			delete(h.initial, obj.Name)
+		}
+		return
+	}
+	if node := h.Get(obj.Name); node != nil {
+		// Instance-sync triggers capture the original instance ID.
+		ops := node.Ops().(*Node)
+		if ops.instanceID == obj.InstanceID() && ops.clientKey == key {
+			h.NodeManager.Upsert(obj)
+			return
+		}
+		h.NodeManager.Delete(node.ResourceCopy())
+	}
+	if !valid {
+		// A later agent update supplies the instance ID and cloud metadata.
+		return
+	}
+	h.instances.ensureRegion(key)
+	h.NodeManager.Upsert(obj)
+}
+
+func (h *nodeHandler) Delete(obj *v2.CiliumNode) {
+	if h.initial != nil {
+		delete(h.initial, obj.Name)
+		return
+	}
+	h.NodeManager.Delete(obj)
+}
+
+func (h *nodeHandler) Resync(ctx context.Context, _ time.Time) {
+	if h.initial == nil {
+		return
+	}
+	initial := h.initial
+	h.initial = nil
+	h.instances.syncInitial(ctx, initial)
+	for _, obj := range initial {
+		if ctx.Err() != nil {
+			return
+		}
+		h.NodeManager.Upsert(obj)
+	}
+}
+
+// NodeManager also schedules Kubernetes updates after a failed calculation.
+// An empty local pool must never replace the last published pool in that case.
+type nodeUpdater struct {
+	ipam.CiliumNodeGetterUpdater
+	instances *InstancesManager
+}
+
+func (u *nodeUpdater) Update(old, obj *v2.CiliumNode) (*v2.CiliumNode, error) {
+	if _, err := u.instances.snapshot(old); err != nil {
+		return nil, nil
+	}
+	return u.CiliumNodeGetterUpdater.Update(old, obj)
+}
+
+func (u *nodeUpdater) UpdateStatus(old, obj *v2.CiliumNode) (*v2.CiliumNode, error) {
+	if _, err := u.instances.snapshot(old); err != nil {
+		return nil, nil
+	}
+	return u.CiliumNodeGetterUpdater.UpdateStatus(old, obj)
 }
 
 // getOrCreateClient returns an existing client for the key, or creates one.

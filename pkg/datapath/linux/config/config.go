@@ -23,6 +23,7 @@ import (
 	"github.com/cilium/cilium/pkg/byteorder"
 	"github.com/cilium/cilium/pkg/cidr"
 	"github.com/cilium/cilium/pkg/datapath/config"
+	"github.com/cilium/cilium/pkg/datapath/eipnat"
 	dpdef "github.com/cilium/cilium/pkg/datapath/linux/config/defines"
 	"github.com/cilium/cilium/pkg/datapath/linux/safenetlink"
 	"github.com/cilium/cilium/pkg/datapath/linux/sysctl"
@@ -379,6 +380,7 @@ func (h *HeaderfileWriter) WriteNodeConfig(w io.Writer, cfg *config.Config) erro
 				!option.Config.EnableIPv4Masquerade && !option.Config.TunnelingEnabled() &&
 				metadata.CachedCloudProvider() == metadata.CloudProviderGCP {
 				cDefinesMap["ENABLE_MC_EIP"] = "1"
+				cDefinesMap["MC_EIP_EXCLUDED(addr)"] = eipnat.ExclusionMacro(eipnat.Exclusions(option.Config))
 			}
 		}
 	}

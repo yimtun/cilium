@@ -7,12 +7,12 @@
 #define MC_EIP_ENABLED 1
 
 /* Shared ABI with pkg/datapath/eipnat/bpf.go. The all-zero key selects
- * one immutable generation of both address indexes and the peer policy.
+ * one immutable generation of both address indexes. Kinds 1-3 belong to the old TCP-only ABI.
  */
 struct mc_eip_key {
 	__u32 generation;
 	__be32 address;
-	__be32 peer;
+	__u32 reserved;
 	__u32 kind;
 };
 
@@ -21,9 +21,7 @@ struct mc_eip_value {
 		__u32 generation;
 		__be32 address;
 	};
-	__be16 port;
-	__u8 protocol;
-	__u8 pad;
+	__u32 reserved;
 };
 
 struct {
@@ -35,6 +33,11 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } cilium_mc_eip4 __section_maps_btf;
 
+enum mc_eip_kind {
+	MC_EIP_BY_POD = 4,
+	MC_EIP_BY_EIP = 5,
+};
+
 enum mc_eip_direction {
 	MC_EIP_INGRESS,
 	MC_EIP_EGRESS,
@@ -42,10 +45,10 @@ enum mc_eip_direction {
 };
 
 static __always_inline const struct mc_eip_value *
-mc_eip_lookup(__u32 gen, __be32 addr, __be32 peer, __u32 kind)
+mc_eip_lookup(__u32 gen, __be32 addr, __u32 kind)
 {
 	struct mc_eip_key key = {
-		.generation = gen, .address = addr, .peer = peer, .kind = kind,
+		.generation = gen, .address = addr, .kind = kind,
 	};
 
 	return map_lookup_elem(&cilium_mc_eip4, &key);
@@ -58,63 +61,48 @@ mc_eip_lookup(__u32 gen, __be32 addr, __be32 peer, __u32 kind)
 static __always_inline int
 mc_eip_translate(struct __ctx_buff *ctx, struct iphdr *ip4, enum mc_eip_direction dir)
 {
-	const struct mc_eip_value *active, *mapping, *policy, *local;
+	const struct mc_eip_value *active, *mapping, *local;
 	const bool ingress = dir == MC_EIP_INGRESS;
 	__be32 src = ip4->saddr, dst = ip4->daddr;
-	__be32 pod, public_ip, peer, target;
-	struct ipv4_ct_tuple tuple = {};
+	const __u8 proto = ip4->protocol;
+	__be32 target, public_ip;
+	bool has_l4;
 	__u32 gen;
 	int off, ret;
 
-	if (ip4->protocol != IPPROTO_TCP)
-		return 0;
-	active = mc_eip_lookup(0, 0, 0, 0);
+	active = mc_eip_lookup(0, 0, 0);
 	if (!active)
 		return 0;
 	gen = active->generation;
-	mapping = mc_eip_lookup(gen, ingress ? dst : src, 0, ingress ? 2 : 1);
+	mapping = mc_eip_lookup(gen, ingress ? dst : src,
+				ingress ? MC_EIP_BY_EIP : MC_EIP_BY_POD);
 	if (!mapping)
 		return 0;
-	pod = ingress ? mapping->address : src;
-	public_ip = ingress ? dst : mapping->address;
-	peer = ingress ? src : dst;
-	policy = mc_eip_lookup(gen, public_ip, peer, 3);
-	if (!policy || policy->protocol != IPPROTO_TCP)
-		return 0;
-	local = mc_eip_lookup(gen, peer, 0, 2);
+
+	/* Same-node EIPs need both rewrites before local delivery. Remote
+	 * traffic is translated at the device, outside Pod policy and CT.
+	 */
+	local = mc_eip_lookup(gen, ingress ? src : dst, MC_EIP_BY_EIP);
 	if (dir == MC_EIP_LOCAL && !local)
 		return 0;
 	if (dir != MC_EIP_LOCAL && local)
 		return DROP_INVALID;
-	target = ingress ? pod : (local ? local->address : dst);
-	if (ipfrag_is_fragment(ipfrag_encode_ipv4(ip4)))
-		return DROP_FRAG_NOSUPPORT;
+	if (dir == MC_EIP_EGRESS && MC_EIP_EXCLUDED(dst))
+		return 0;
+
+	target = ingress ? mapping->address : (local ? local->address : dst);
+	public_ip = mapping->address;
 	off = ETH_HLEN + ipv4_hdrlen(ip4);
-	/* CT stores wire source port first, in the dport member. */
-	tuple.saddr = ingress ? peer : pod;
-	tuple.daddr = ingress ? pod : peer;
-	tuple.nexthdr = IPPROTO_TCP;
-	if (ctx_load_bytes(ctx, off, &tuple.dport, 4) < 0)
-		return DROP_CT_INVALID_HDR;
-	if (tuple.sport != policy->port) {
-		if (tuple.dport != policy->port)
-			return 0;
-		if (ingress) {
-			if (!ct_has_egress_entry4(get_ct_map4(&tuple), &tuple))
-				return 0;
-		} else if (!ct_is_reply4(get_ct_map4(&tuple), &tuple)) {
-			return 0;
-		}
-	}
+	has_l4 = ipfrag_has_l4_header(ipfrag_encode_ipv4(ip4));
 	if (!ingress) {
-		ret = snat_v4_rewrite_headers(ctx, IPPROTO_TCP, ETH_HLEN, true, off,
+		ret = snat_v4_rewrite_headers(ctx, proto, ETH_HLEN, has_l4, off,
 					      src, public_ip, offsetof(struct iphdr, saddr),
 					      0, 0, 0, 0);
 		if (ret < 0)
 			return ret;
 	}
 	if (ingress || dir == MC_EIP_LOCAL) {
-		ret = snat_v4_rewrite_headers(ctx, IPPROTO_TCP, ETH_HLEN, true, off,
+		ret = snat_v4_rewrite_headers(ctx, proto, ETH_HLEN, has_l4, off,
 					      dst, target, offsetof(struct iphdr, daddr),
 					      0, 0, 0, 0);
 		if (ret < 0)

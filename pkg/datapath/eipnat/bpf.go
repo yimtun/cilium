@@ -10,8 +10,6 @@ import (
 	"maps"
 
 	"github.com/cilium/ebpf"
-
-	"github.com/cilium/cilium/pkg/u8proto"
 )
 
 // The datapath loader pins this shared map from bpf/lib/mc_eip.h.
@@ -21,32 +19,29 @@ const maxEntries = 65536
 
 type BPF struct{ Path string }
 
+// Preserve the pinned map layout across upgrades. Use new kinds so
+// legacy peer-restricted entries cannot become unrestricted by accident.
+const (
+	byPod = 4
+	byEIP = 5
+)
+
 type mapKey struct {
-	Generation    uint32
-	Address, Peer [4]byte
-	Kind          uint32
+	Generation uint32
+	Address    [4]byte
+	Reserved   uint32
+	Kind       uint32
 }
 type mapValue struct {
 	Address  [4]byte
-	Port     [2]byte
-	Protocol u8proto.U8proto
-	Pad      uint8
+	Reserved uint32
 }
 
 func entries(r Rules, gen uint32) (map[mapKey]mapValue, error) {
 	out := map[mapKey]mapValue{}
 	for pod, public := range r.ByPod {
-		policy := r.Policy[pod]
-		if policy.Protocol != u8proto.TCP {
-			return nil, fmt.Errorf("unsupported EIP protocol %d", policy.Protocol)
-		}
-		out[mapKey{Generation: gen, Address: pod.As4(), Kind: 1}] = mapValue{Address: public.As4()}
-		out[mapKey{Generation: gen, Address: public.As4(), Kind: 2}] = mapValue{Address: pod.As4()}
-		value := mapValue{Protocol: policy.Protocol}
-		binary.BigEndian.PutUint16(value.Port[:], policy.Port)
-		for _, peer := range policy.Peers {
-			out[mapKey{Generation: gen, Address: public.As4(), Peer: peer.As4(), Kind: 3}] = value
-		}
+		out[mapKey{Generation: gen, Address: pod.As4(), Kind: byPod}] = mapValue{Address: public.As4()}
+		out[mapKey{Generation: gen, Address: public.As4(), Kind: byEIP}] = mapValue{Address: pod.As4()}
 	}
 	if len(out) > (maxEntries-1)/2 {
 		return nil, fmt.Errorf("EIP NAT snapshot too large: %d", len(out))

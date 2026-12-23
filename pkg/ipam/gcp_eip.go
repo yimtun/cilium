@@ -8,14 +8,12 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
-	"strings"
 
 	"github.com/cilium/cilium/pkg/bpf"
 	"github.com/cilium/cilium/pkg/datapath/eipnat"
 	v2 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2"
 	"github.com/cilium/cilium/pkg/logging/logfields"
 	"github.com/cilium/cilium/pkg/multicloud/metadata"
-	"github.com/cilium/cilium/pkg/u8proto"
 )
 
 // Keep invalid addresses as zero values. The manager rejects the entire
@@ -25,14 +23,9 @@ func eipMappings(node *v2.CiliumNode) []eipnat.Mapping {
 	for ip, b := range node.Status.MultiCloud.EIPs {
 		pod, _ := netip.ParseAddr(ip)
 		public, _ := netip.ParseAddr(b.PublicIP)
-		m := eipnat.Mapping{Lease: b.PodUID, PodIP: pod, PublicIP: public, Policy: eipnat.Policy{Protocol: u8proto.TCP, Port: 9093}}
-		if b.NATPeers != "" {
-			for value := range strings.SplitSeq(b.NATPeers, ",") {
-				peer, _ := netip.ParseAddr(value)
-				m.Peers = append(m.Peers, peer)
-			}
-		}
-		state = append(state, m)
+		// Older operators set NATPeers after claiming the EIP and clear it
+		// before releasing the IP guard. Keep that handshake, not the ACL.
+		state = append(state, eipnat.Mapping{Lease: b.PodUID, PodIP: pod, PublicIP: public, Active: b.NATPeers != ""})
 	}
 	slices.SortFunc(state, func(a, b eipnat.Mapping) int { return a.PodIP.Compare(b.PodIP) })
 	return state
@@ -53,7 +46,7 @@ func (n *nodeStore) updateEIPNAT(node *v2.CiliumNode) {
 			case !n.conf.UnsafeDaemonConfigOption.EnableHostLegacyRouting:
 				backend = eipnat.BPF{Path: bpf.MapPath(n.logger, eipnat.MapName)}
 			case n.conf.DatapathMode == "veth":
-				backend = eipnat.IPTables{}
+				backend = eipnat.IPTables{Exclude: eipnat.Exclusions(n.conf)}
 			}
 		}
 		n.eipNAT = eipnat.New(backend, func(result eipnat.Result) {

@@ -6,27 +6,27 @@ package eipnat
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"os/exec"
 	"slices"
 	"strings"
-
-	"github.com/cilium/cilium/pkg/u8proto"
 )
 
 // Keep these outside the CILIUM_ prefix swept by the main iptables manager.
 const (
-	pre  = "MC-EIP-DNAT"
-	post = "MC-EIP-SNAT"
+	pre    = "MC-EIP-DNAT"
+	post   = "MC-EIP-SNAT"
+	source = "MC-EIP-SOURCE"
 )
 
-type IPTables struct{}
+type IPTables struct{ Exclude []netip.Prefix }
 
-func (IPTables) Apply(ctx context.Context, rules Rules) error {
+func (b IPTables) Apply(ctx context.Context, rules Rules) error {
 	out, err := exec.CommandContext(ctx, "iptables", "-w", "3", "-t", "nat", "-S").Output()
 	if err != nil {
 		return fmt.Errorf("list IPv4 NAT chains: %w", err)
 	}
-	transaction, err := restore(string(out), rules)
+	transaction, err := restore(string(out), rules, b.Exclude)
 	if err != nil || transaction == "" {
 		return err
 	}
@@ -38,9 +38,12 @@ func (IPTables) Apply(ctx context.Context, rules Rules) error {
 	return nil
 }
 
-func restore(current string, rules Rules) (string, error) {
+func restore(current string, rules Rules, exclude []netip.Prefix) (string, error) {
+	if exclude == nil {
+		exclude = Exclusions(nil)
+	}
 	var lines []string
-	for _, hook := range []struct{ parent, chain string }{{"PREROUTING", pre}, {"POSTROUTING", post}} {
+	for _, hook := range []struct{ parent, chain string }{{"PREROUTING", pre}, {"POSTROUTING", post}, {"", source}} {
 		exists := false
 		jump := hook.parent + " -j " + hook.chain
 		for line := range strings.SplitSeq(current, "\n") {
@@ -59,33 +62,29 @@ func restore(current string, rules Rules) (string, error) {
 		} else if len(rules.ByPod) > 0 {
 			lines = append(lines, "-N "+hook.chain)
 		}
-		if len(rules.ByPod) > 0 {
+		if hook.parent != "" && len(rules.ByPod) > 0 {
 			lines = append(lines, "-I "+hook.parent+" 1 -j "+hook.chain)
 		}
 	}
 	if len(lines) == 0 {
 		return "", nil
 	}
-	var entries []string
-	for pod, public := range rules.ByPod {
-		policy := rules.Policy[pod]
-		if policy.Protocol != u8proto.TCP {
-			return "", fmt.Errorf("unsupported iptables EIP protocol %d", policy.Protocol)
-		}
-		for _, peer := range policy.Peers {
-			src, dst, dnat := peer, public, pod
-			snatDst, match := peer, ""
-			if local, ok := rules.ByEIP[peer]; ok {
-				src, dst, dnat = pod, peer, local
-				snatDst = local
-				// A private connection to the same Pod must retain its original source.
-				match = " -m conntrack --ctstate DNAT --ctorigdst " + peer.String()
-			}
+	if len(rules.ByPod) > 0 {
+		var entries []string
+		for pod, public := range rules.ByPod {
+			// Before bypassing private destinations, recognize a local DNAT
+			// by its original EIP. A direct connection to the Pod must not match.
 			entries = append(entries,
-				fmt.Sprintf("-A %s -s %s -d %s -p tcp --dport %d -j DNAT --to-destination %s", pre, src, dst, policy.Port, dnat),
-				fmt.Sprintf("-A %s -s %s -d %s -p tcp --dport %d%s -j SNAT --to-source %s", post, pod, snatDst, policy.Port, match, public))
+				fmt.Sprintf("-A %s -d %s -j DNAT --to-destination %s", pre, public, pod),
+				fmt.Sprintf("-A %s -d %s -m conntrack --ctstate DNAT --ctorigdst %s -g %s", post, pod, public, source),
+				fmt.Sprintf("-A %s -s %s -j SNAT --to-source %s", source, pod, public))
 		}
+		slices.Sort(entries)
+		lines = append(lines, entries...)
+		for _, prefix := range exclude {
+			lines = append(lines, fmt.Sprintf("-A %s -d %s -j RETURN", post, prefix))
+		}
+		lines = append(lines, "-A "+post+" -j "+source)
 	}
-	slices.Sort(entries)
-	return "*nat\n" + strings.Join(append(lines, entries...), "\n") + "\nCOMMIT\n", nil
+	return "*nat\n" + strings.Join(append(lines, "COMMIT"), "\n") + "\n", nil
 }

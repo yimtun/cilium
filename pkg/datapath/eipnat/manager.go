@@ -12,22 +12,14 @@ import (
 
 	"github.com/cilium/cilium/pkg/lock"
 	"github.com/cilium/cilium/pkg/time"
-	"github.com/cilium/cilium/pkg/u8proto"
 )
 
-// Rules separates one-to-one address ownership from traffic selection.
+// Rules maps private and public IPv4 addresses in both directions.
 // Both indexes belong to the same generation. Backends never infer the
 // destination Pod from a transport port (including ephemeral reply ports).
 type Rules struct {
-	ByPod  map[netip.Addr]netip.Addr
-	ByEIP  map[netip.Addr]netip.Addr
-	Policy map[netip.Addr]Policy
-}
-
-type Policy struct {
-	Peers    []netip.Addr
-	Protocol u8proto.U8proto
-	Port     uint16
+	ByPod map[netip.Addr]netip.Addr
+	ByEIP map[netip.Addr]netip.Addr
 }
 
 // Backend owns only its own datapath entries. Apply is serialized, idempotent
@@ -38,31 +30,28 @@ type Backend interface {
 }
 
 // Mapping includes the lease identity to fence delayed results on IP reuse.
-// Empty Peers reserves an address without requesting any translation.
+// A reservation stays inactive until the operator requests translation.
 type Mapping struct {
 	Lease           string
 	PodIP, PublicIP netip.Addr
-	Policy
+	Active          bool
 }
 
 func compile(state []Mapping) (Rules, error) {
-	out := Rules{ByPod: map[netip.Addr]netip.Addr{}, ByEIP: map[netip.Addr]netip.Addr{}, Policy: map[netip.Addr]Policy{}}
+	out := Rules{ByPod: map[netip.Addr]netip.Addr{}, ByEIP: map[netip.Addr]netip.Addr{}}
 	valid := func(a netip.Addr) bool { return a.Is4() && a.IsGlobalUnicast() }
+	seen := make(map[netip.Addr]bool, 2*len(state))
 	for _, m := range state {
-		if len(m.Peers) == 0 {
-			continue
-		}
-		if !valid(m.PodIP) || !valid(m.PublicIP) || m.Port == 0 || m.Protocol == 0 || out.ByPod[m.PodIP].IsValid() || out.ByEIP[m.PublicIP].IsValid() {
+		if !valid(m.PodIP) || !valid(m.PublicIP) || m.PodIP == m.PublicIP ||
+			seen[m.PodIP] || seen[m.PublicIP] {
 			return Rules{}, fmt.Errorf("invalid or duplicate EIP mapping for %s", m.PodIP)
 		}
-		for _, peer := range m.Peers {
-			if !valid(peer) {
-				return Rules{}, fmt.Errorf("invalid peer EIP for %s", m.PodIP)
-			}
+		seen[m.PodIP], seen[m.PublicIP] = true, true
+		if !m.Active {
+			continue
 		}
 		out.ByPod[m.PodIP] = m.PublicIP
 		out.ByEIP[m.PublicIP] = m.PodIP
-		out.Policy[m.PodIP] = m.Policy
 	}
 	return out, nil
 }
@@ -92,9 +81,7 @@ func New(backend Backend, notify func(Result)) *Manager {
 func (m *Manager) UpdateDesiredState(state []Mapping) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.generation != 0 && slices.EqualFunc(m.state, state, func(a, b Mapping) bool {
-		return a.Lease == b.Lease && a.PodIP == b.PodIP && a.PublicIP == b.PublicIP && a.Protocol == b.Protocol && a.Port == b.Port && slices.Equal(a.Peers, b.Peers)
-	}) {
+	if m.generation != 0 && slices.Equal(m.state, state) {
 		return
 	}
 	m.state = state

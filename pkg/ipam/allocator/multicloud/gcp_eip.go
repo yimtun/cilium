@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 
 	mc "github.com/cilium/cilium/pkg/multicloud/eni/types"
@@ -59,6 +60,18 @@ func (g *gcpEIPs) base() string          { return "/projects/" + g.project + "/r
 func (g *gcpEIPs) zoneBase() string      { return "/projects/" + g.project + "/zones/" + g.zone }
 func (g *gcpEIPs) rule(ip string) string { return "cilium-eip-" + strings.ReplaceAll(ip, ".", "-") }
 
+// The target instance is shared by all NICs. The lease identifies the
+// specific interface that owns the Pod alias, not the forwarding ingress.
+func parseGCPLeaseENI(eni string) (string, string, error) {
+	id, nic, err := gcpParseENIID(eni)
+	vm, vmErr := strconv.ParseUint(id, 10, 64)
+	index, nicErr := strconv.ParseUint(strings.TrimPrefix(nic, "nic"), 10, 32)
+	if err != nil || vmErr != nil || vm == 0 || nicErr != nil || fmt.Sprintf("%d:nic%d", vm, index) != eni {
+		return "", "", fmt.Errorf("invalid GCP EIP interface %q", eni)
+	}
+	return id, nic, nil
+}
+
 func (g *gcpEIPs) list(ctx context.Context, cluster string) (map[string]address, error) {
 	result := map[string]address{}
 	g.resources = map[string]regionalAddress{}
@@ -91,8 +104,8 @@ func (g *gcpEIPs) list(ctx context.Context, cluster string) (map[string]address,
 				}
 				fields := strings.Fields(f.Description)
 				if len(fields) == 5 && fields[0] == "cilium-multicloud" && fields[1] == cluster && fields[2] == a.owner && f.IPAddress == a.public && f.matchesProtocol() && f.LoadBalancingScheme == "EXTERNAL" {
-					id, nic, err := gcpParseENIID(fields[3])
-					if err != nil || nic != "nic0" {
+					id, _, err := parseGCPLeaseENI(fields[3])
+					if err != nil {
 						return nil, fmt.Errorf("invalid target %s", fields[3])
 					}
 					if computePath(f.Target) == g.target(id) {

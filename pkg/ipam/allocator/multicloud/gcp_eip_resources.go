@@ -145,12 +145,22 @@ func (g *gcpEIPs) ensureFirewall(ctx context.Context, b mc.EIPBinding, network s
 }
 
 func (g *gcpEIPs) prepare(ctx context.Context, b mc.EIPBinding, ip, instance string) error {
-	vm, nic, err := g.fetchInstance(ctx, instance, "nic0")
+	id, name, err := parseGCPLeaseENI(b.ENIID)
+	if err != nil || id != instance {
+		return fmt.Errorf("GCP interface %q does not match instance %q", b.ENIID, instance)
+	}
+	vm, nic, err := g.fetchInstance(ctx, instance, name)
 	if err != nil {
 		return err
 	}
-	if vm.ID != instance || b.ENIID != gcpMakeENIID(instance, "nic0") || !slices.ContainsFunc(nic.AliasIpRanges, func(a gcpAlias) bool { return strings.TrimSuffix(a.IPCidrRange, "/32") == ip }) {
-		return fmt.Errorf("GCP requires matching nic0 alias /32")
+	if vm.ID != instance || !slices.ContainsFunc(nic.AliasIpRanges, func(a gcpAlias) bool { return strings.TrimSuffix(a.IPCidrRange, "/32") == ip }) {
+		return fmt.Errorf("GCP requires matching %s alias /32 on %s", ip, b.ENIID)
+	}
+	// Default target instances receive traffic on nic0. Only allow aliases
+	// in that VPC; never open a firewall in an unrelated Pod network.
+	ingress := slices.IndexFunc(vm.NetworkInterfaces, func(n gcpNIC) bool { return n.Name == "nic0" })
+	if ingress < 0 || nic.Network == "" || computePath(vm.NetworkInterfaces[ingress].Network) != computePath(nic.Network) {
+		return fmt.Errorf("GCP EIP interface %s must share the nic0 VPC", b.ENIID)
 	}
 	if err = g.enableForwarding(ctx, vm); err != nil {
 		return err
@@ -158,7 +168,7 @@ func (g *gcpEIPs) prepare(ctx context.Context, b mc.EIPBinding, ip, instance str
 	if err = g.ensureTarget(ctx, b.Cluster, vm); err != nil {
 		return err
 	}
-	return g.ensureFirewall(ctx, b, nic.Network)
+	return g.ensureFirewall(ctx, b, vm.NetworkInterfaces[ingress].Network)
 }
 
 // Called only after the address has been observed free. Keep the shared
@@ -176,14 +186,21 @@ func (g *gcpEIPs) cleanup(ctx context.Context, b mc.EIPBinding, addresses map[st
 	} else if !errors.Is(err, errGCPNotFound) {
 		return err
 	}
-	for _, a := range addresses {
-		if a.eni == b.ENIID {
-			return nil
-		}
-	}
-	id, _, err := gcpParseENIID(b.ENIID)
+	id, _, err := parseGCPLeaseENI(b.ENIID)
 	if err != nil {
 		return err
+	}
+	for _, a := range addresses {
+		if a.eni == "" {
+			continue
+		}
+		other, _, err := parseGCPLeaseENI(a.eni)
+		if err != nil {
+			return err
+		}
+		if other == id {
+			return nil
+		}
 	}
 	var t eipTarget
 	err = g.doGet(ctx, g.target(id), &t)

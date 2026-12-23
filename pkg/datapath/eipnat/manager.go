@@ -18,8 +18,9 @@ import (
 // Both indexes belong to the same generation. Backends never infer the
 // destination Pod from a transport port (including ephemeral reply ports).
 type Rules struct {
-	ByPod map[netip.Addr]netip.Addr
-	ByEIP map[netip.Addr]netip.Addr
+	ByPod      map[netip.Addr]netip.Addr
+	ByEIP      map[netip.Addr]netip.Addr
+	ViaPrimary []netip.Addr
 }
 
 // Backend owns only its own datapath entries. Apply is serialized, idempotent
@@ -35,6 +36,7 @@ type Mapping struct {
 	Lease           string
 	PodIP, PublicIP netip.Addr
 	Active          bool
+	ViaPrimary      bool
 }
 
 func compile(state []Mapping) (Rules, error) {
@@ -49,6 +51,9 @@ func compile(state []Mapping) (Rules, error) {
 		seen[m.PodIP], seen[m.PublicIP] = true, true
 		if !m.Active {
 			continue
+		}
+		if m.ViaPrimary {
+			out.ViaPrimary = append(out.ViaPrimary, m.PodIP)
 		}
 		out.ByPod[m.PodIP] = m.PublicIP
 		out.ByEIP[m.PublicIP] = m.PodIP

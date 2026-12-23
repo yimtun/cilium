@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 
 	"github.com/cilium/cilium/pkg/bpf"
 	"github.com/cilium/cilium/pkg/datapath/eipnat"
@@ -25,7 +26,7 @@ func eipMappings(node *v2.CiliumNode) []eipnat.Mapping {
 		public, _ := netip.ParseAddr(b.PublicIP)
 		// Older operators set NATPeers after claiming the EIP and clear it
 		// before releasing the IP guard. Keep that handshake, not the ACL.
-		state = append(state, eipnat.Mapping{Lease: b.PodUID, PodIP: pod, PublicIP: public, Active: b.NATPeers != ""})
+		state = append(state, eipnat.Mapping{Lease: b.PodUID, PodIP: pod, PublicIP: public, Active: b.NATPeers != "", ViaPrimary: b.ENIID != "" && !strings.HasSuffix(b.ENIID, ":nic0")})
 	}
 	slices.SortFunc(state, func(a, b eipnat.Mapping) int { return a.PodIP.Compare(b.PodIP) })
 	return state
@@ -49,6 +50,7 @@ func (n *nodeStore) updateEIPNAT(node *v2.CiliumNode) {
 				backend = eipnat.IPTables{Exclude: eipnat.Exclusions(n.conf)}
 			}
 		}
+		backend = eipnat.GCPRouting{Backend: backend, Exclude: eipnat.Exclusions(n.conf)}
 		n.eipNAT = eipnat.New(backend, func(result eipnat.Result) {
 			if result.Err != nil {
 				n.logger.Warn("Unable to reconcile EIP NAT", logfields.Error, result.Err)

@@ -767,6 +767,21 @@ func deriveGatewayIP(logger *slog.Logger, cidr string, index int) string {
 	return gw.String()
 }
 
+// multiCloudRoutingIndex uses the guest's ethN or ensN suffix to select a
+// local routing table independently of the cloud attachment index.
+func multiCloudRoutingIndex(name string) (int, error) {
+	suffix, ok := strings.CutPrefix(name, "ens")
+	if !ok {
+		suffix, ok = strings.CutPrefix(name, "eth")
+	}
+	index, err := strconv.ParseUint(suffix, 10, 8)
+	// Per-interface tables start at 10. Table 200 is reserved for IPsec.
+	if !ok || err != nil || strconv.FormatUint(index, 10) != suffix || index >= 190 {
+		return 0, fmt.Errorf("multicloud: unsupported interface name %q for routing", name)
+	}
+	return int(index), nil
+}
+
 func (a *crdAllocator) buildAllocationResult(ip net.IP, ipInfo *ipamTypes.AllocationIP) (result *AllocationResult, err error) {
 	result = &AllocationResult{IP: ip}
 
@@ -862,8 +877,10 @@ func (a *crdAllocator) buildAllocationResult(ip net.IP, ipInfo *ipamTypes.Alloca
 		if err != nil {
 			return nil, fmt.Errorf("multicloud: %w", err)
 		}
-		var ifNum int
-		fmt.Sscanf(link.Attrs().Name, "eth%d", &ifNum)
+		ifNum, err := multiCloudRoutingIndex(link.Attrs().Name)
+		if err != nil {
+			return nil, err
+		}
 		result.PrimaryMAC = mac
 		result.CIDRs = []string{subnetCIDR}
 		gatewayOffset := 1

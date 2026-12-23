@@ -613,7 +613,40 @@ func (n *NodeDiscovery) mutateNodeResource(ctx context.Context, nodeResource *ci
 			VPCID:         meta.VPCID,
 			SubnetID:      meta.SubnetID,
 		}
+		if err := n.config.configureMultiCloudIPAM(nodeResource); err != nil {
+			return err
+		}
 	}
 
+	return nil
+}
+
+// configureMultiCloudIPAM publishes node-specific settings before the first
+// allocation. A nil index preserves provider defaults, while zero includes eth0.
+func (c config) configureMultiCloudIPAM(node *ciliumv2.CiliumNode) error {
+	if c.MaxInterfaces < 1 || c.MaxInterfaces > 2147483647 {
+		return fmt.Errorf("invalid max-interfaces %d", c.MaxInterfaces)
+	}
+	if c.MaxIPv4PerInterface < 2 || c.MaxIPv4PerInterface > 2147483647 {
+		return fmt.Errorf("invalid max-ipv4-per-interface %d (need at least 2 including the primary IP)", c.MaxIPv4PerInterface)
+	}
+	first := c.MulticloudFirstInterfaceIndex
+	if first < -1 || first > 2147483647 {
+		return fmt.Errorf("invalid multicloud-first-interface-index %d", first)
+	}
+	pre := c.IPAMPreAllocate
+	if pre < 0 {
+		return fmt.Errorf("invalid ipam-pre-allocate %d", pre)
+	}
+	if pre == 0 {
+		pre = multiCloudTypes.DefaultPreAllocate
+	}
+	node.Spec.MultiCloud.MaxInterfaces = c.MaxInterfaces
+	node.Spec.MultiCloud.MaxIPv4PerInterface = c.MaxIPv4PerInterface
+	node.Spec.IPAM.PreAllocate = pre
+	node.Spec.ENI.FirstInterfaceIndex = nil
+	if first >= 0 {
+		node.Spec.ENI.FirstInterfaceIndex = &first
+	}
 	return nil
 }

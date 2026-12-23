@@ -85,9 +85,7 @@ func azureVMName(armID string) string {
 
 // ── CloudAPI implementation ───────────────────────────────────────────────────
 
-// GetInstances lists all NICs in the resource group and groups non-primary NICs
-// by VM instance. The non-primary NIC (pod NIC / eth1) is what the operator
-// manages for pod IP allocation.
+// Keep primary NICs in the cache. Selection is per node.
 func (c *azureClient) GetInstances(ctx context.Context) (*ipamTypes.InstanceMap, error) {
 	result := ipamTypes.NewInstanceMap()
 
@@ -99,10 +97,6 @@ func (c *azureClient) GetInstances(ctx context.Context) (*ipamTypes.InstanceMap,
 		}
 		for _, iface := range page.Value {
 			if iface.Properties == nil || iface.Properties.VirtualMachine == nil || iface.Properties.VirtualMachine.ID == nil {
-				continue
-			}
-			// Skip primary NIC (eth0); only manage the pod NIC (eth1+).
-			if iface.Properties.Primary != nil && *iface.Properties.Primary {
 				continue
 			}
 			instanceID := azureVMName(*iface.Properties.VirtualMachine.ID)
@@ -129,9 +123,6 @@ func (c *azureClient) GetInstance(ctx context.Context, instanceID string) (*ipam
 			if !strings.EqualFold(azureVMName(*iface.Properties.VirtualMachine.ID), instanceID) {
 				continue
 			}
-			if iface.Properties.Primary != nil && *iface.Properties.Primary {
-				continue
-			}
 			eni := azureBuildENI(iface)
 			ifaces[eni.NetworkInterfaceID] = ipamTypes.InterfaceRevision{Resource: eni}
 		}
@@ -153,8 +144,8 @@ func (c *azureClient) CreateNetworkInterface(_ context.Context, _ int, _, _ stri
 }
 
 func (c *azureClient) WaitENIAvailable(_ context.Context, _ string) error          { return nil }
-func (c *azureClient) AttachNetworkInterface(_ context.Context, _, _ string) error  { return nil }
-func (c *azureClient) WaitENIAttached(_ context.Context, _ string) error            { return nil }
+func (c *azureClient) AttachNetworkInterface(_ context.Context, _, _ string) error { return nil }
+func (c *azureClient) WaitENIAttached(_ context.Context, _ string) error           { return nil }
 
 // AssignPrivateIpAddresses adds `count` secondary IP configurations to the pod NIC.
 // Azure dynamically assigns IPs from the subnet; we re-fetch after update to get actual IPs.
@@ -251,8 +242,9 @@ func azureBuildENI(iface *armnetwork.Interface) *ENI {
 	if iface.Properties == nil {
 		return eni
 	}
+	eni.Primary = iface.Properties.Primary != nil && *iface.Properties.Primary
 	for _, cfg := range iface.Properties.IPConfigurations {
-		if cfg.Properties == nil || cfg.Properties.PrivateIPAddress == nil {
+		if cfg.Properties == nil || cfg.Properties.PrivateIPAddress == nil || (eni.Primary && (cfg.Properties.Primary == nil || cfg.Properties.PublicIPAddress != nil)) {
 			continue
 		}
 		primary := cfg.Properties.Primary != nil && *cfg.Properties.Primary
@@ -281,4 +273,3 @@ func azureIPSet(iface armnetwork.Interface) map[string]bool {
 	}
 	return set
 }
-

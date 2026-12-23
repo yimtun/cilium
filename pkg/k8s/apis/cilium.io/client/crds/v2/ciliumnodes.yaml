@@ -435,6 +435,16 @@ spec:
                     description: InstanceType is the cloud provider's instance type,
                       if reported.
                     type: string
+                  max-interfaces:
+                    description: MaxInterfaces includes the primary network interface.
+                    maximum: 2147483647
+                    minimum: 1
+                    type: integer
+                  max-ipv4-per-interface:
+                    description: MaxIPv4PerInterface includes the primary private IPv4 address.
+                    maximum: 2147483647
+                    minimum: 2
+                    type: integer
                   region:
                     description: Region is the cloud region where the node resides.
                     type: string

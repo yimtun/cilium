@@ -270,6 +270,9 @@ func (c *tencentClient) describeNetworkInterfacesByInstance(ctx context.Context,
 
 func parseTencentENI(iface *tcVpc.NetworkInterface) *ENI {
 	eni := &ENI{Primary: iface.Primary != nil && *iface.Primary}
+	if iface.Attachment != nil && iface.Attachment.DeviceIndex != nil {
+		eni.Number = int(*iface.Attachment.DeviceIndex)
+	}
 	if iface.NetworkInterfaceId != nil {
 		eni.NetworkInterfaceID = *iface.NetworkInterfaceId
 	}

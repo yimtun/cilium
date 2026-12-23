@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -119,29 +120,6 @@ type gcpOpError struct {
 	} `json:"errors"`
 }
 
-// ── NIC selection ─────────────────────────────────────────────────────────────
-
-// podNICs returns all NICs available for pod IP allocation.
-// Non-nic0 NICs (nic1, nic2, …) are preferred; nic0 is the fallback.
-func podNICs(nics []gcpNIC) []gcpNIC {
-	var secondary []gcpNIC
-	var nic0 *gcpNIC
-	for i := range nics {
-		if nics[i].Name == "nic0" {
-			nic0 = &nics[i]
-		} else {
-			secondary = append(secondary, nics[i])
-		}
-	}
-	if len(secondary) > 0 {
-		return secondary
-	}
-	if nic0 != nil {
-		return []gcpNIC{*nic0}
-	}
-	return nil
-}
-
 // ── ENI ID encoding ───────────────────────────────────────────────────────────
 
 // ENI ID format: "<numericInstanceID>:<nicName>", e.g. "3256678776495443166:nic1"
@@ -155,7 +133,8 @@ func gcpParseENIID(id string) (instanceID, nicName string, err error) {
 	return parts[0], parts[1], nil
 }
 
-func gcpBuildENI(instanceID string, nic *gcpNIC) *ENI {
+func gcpBuildENI(instanceID string, nic *gcpNIC, single bool) *ENI {
+	number, _ := strconv.Atoi(strings.TrimPrefix(nic.Name, "nic"))
 	ips := []PrivateIP{{PrivateIpAddress: nic.NetworkIP, Primary: true}}
 	for _, alias := range nic.AliasIpRanges {
 		ip := strings.TrimSuffix(alias.IPCidrRange, "/32")
@@ -165,6 +144,9 @@ func gcpBuildENI(instanceID string, nic *gcpNIC) *ENI {
 	}
 	return &ENI{
 		NetworkInterfaceID: gcpMakeENIID(instanceID, nic.Name),
+		Primary:            nic.Name == "nic0",
+		Number:             number,
+		singleGCPNIC:       single,
 		PrivateIPAddresses: ips,
 	}
 }
@@ -178,9 +160,9 @@ func (c *gcpClient) GetInstances(ctx context.Context) (*ipamTypes.InstanceMap, e
 	}
 	result := ipamTypes.NewInstanceMap()
 	for _, inst := range resp.Items {
-		for _, nic := range podNICs(inst.NetworkInterfaces) {
+		for _, nic := range inst.NetworkInterfaces {
 			nic := nic
-			result.Update(inst.ID, ipamTypes.InterfaceRevision{Resource: gcpBuildENI(inst.ID, &nic)})
+			result.Update(inst.ID, ipamTypes.InterfaceRevision{Resource: gcpBuildENI(inst.ID, &nic, len(inst.NetworkInterfaces) == 1)})
 		}
 	}
 	return result, nil
@@ -193,7 +175,7 @@ func (c *gcpClient) GetInstance(ctx context.Context, instanceID string) (*ipamTy
 		&inst); err != nil {
 		return nil, err
 	}
-	nics := podNICs(inst.NetworkInterfaces)
+	nics := inst.NetworkInterfaces
 	if len(nics) == 0 {
 		return nil, fmt.Errorf("gcp: no usable NIC on instance %s", instanceID)
 	}
@@ -201,7 +183,7 @@ func (c *gcpClient) GetInstance(ctx context.Context, instanceID string) (*ipamTy
 	for _, nic := range nics {
 		nic := nic
 		id := gcpMakeENIID(inst.ID, nic.Name)
-		ifaces[id] = ipamTypes.InterfaceRevision{Resource: gcpBuildENI(inst.ID, &nic)}
+		ifaces[id] = ipamTypes.InterfaceRevision{Resource: gcpBuildENI(inst.ID, &nic, len(inst.NetworkInterfaces) == 1)}
 	}
 	return &ipamTypes.Instance{Interfaces: ifaces}, nil
 }
@@ -216,9 +198,9 @@ func (c *gcpClient) CreateNetworkInterface(_ context.Context, _ int, _, _ string
 	return "", nil, fmt.Errorf("gcp: dynamic NIC creation is not supported; pre-create NICs in Terraform")
 }
 
-func (c *gcpClient) WaitENIAvailable(_ context.Context, _ string) error              { return nil }
-func (c *gcpClient) AttachNetworkInterface(_ context.Context, _, _ string) error     { return nil }
-func (c *gcpClient) WaitENIAttached(_ context.Context, _ string) error               { return nil }
+func (c *gcpClient) WaitENIAvailable(_ context.Context, _ string) error          { return nil }
+func (c *gcpClient) AttachNetworkInterface(_ context.Context, _, _ string) error { return nil }
+func (c *gcpClient) WaitENIAttached(_ context.Context, _ string) error           { return nil }
 
 func (c *gcpClient) AssignPrivateIpAddresses(ctx context.Context, eid string, count int) ([]string, error) {
 	instanceID, nicName, err := gcpParseENIID(eid)

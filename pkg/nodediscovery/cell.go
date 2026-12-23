@@ -9,6 +9,7 @@ import (
 
 	"github.com/cilium/cilium/pkg/defaults"
 	"github.com/cilium/cilium/pkg/endpoint/regeneration"
+	multiCloudTypes "github.com/cilium/cilium/pkg/multicloud/eni/types"
 )
 
 // The node discovery cell provides the local node configuration and node discovery
@@ -39,6 +40,10 @@ var defaultConfig = config{
 	IPAMMaxAllocate:  0,
 	IPAMStaticIPTags: map[string]string{},
 
+	MulticloudFirstInterfaceIndex: -1,
+	MaxInterfaces:                 multiCloudTypes.DefaultMaxInterfaces,
+	MaxIPv4PerInterface:           multiCloudTypes.DefaultMaxIPv4PerInterface,
+
 	ENIFirstInterfaceIndex:     defaults.ENIFirstInterfaceIndex,
 	ENISubnetIDs:               []string{},
 	ENISubnetTags:              map[string]string{},
@@ -62,6 +67,10 @@ type config struct {
 	IPAMPreAllocate  int
 	IPAMMaxAllocate  int
 	IPAMStaticIPTags map[string]string
+
+	MulticloudFirstInterfaceIndex int
+	MaxInterfaces                 int
+	MaxIPv4PerInterface           int
 
 	ENIFirstInterfaceIndex     int
 	ENISubnetIDs               []string
@@ -87,6 +96,9 @@ func (c config) Flags(flags *pflag.FlagSet) {
 	flags.Int("ipam-max-allocate", c.IPAMMaxAllocate, "Maximum number of IPs that can be allocated at the node level")
 	flags.StringToString("ipam-static-ip-tags", c.IPAMStaticIPTags, "List of tags to determine the pool of IPs from which to attribute a static IP to the node at the node level, this currently works with AWS and Azure")
 
+	flags.Int("max-interfaces", c.MaxInterfaces, "Maximum number of interfaces on this MultiCloud node, including the primary interface")
+	flags.Int("max-ipv4-per-interface", c.MaxIPv4PerInterface, "Maximum number of private IPv4 addresses per MultiCloud interface, including the primary IP")
+	flags.Int("multicloud-first-interface-index", c.MulticloudFirstInterfaceIndex, "Lowest eligible MultiCloud interface index (-1 preserves provider defaults)")
 	flags.Int("eni-first-interface-index", c.ENIFirstInterfaceIndex, "Index of the first ENI to use for IP allocation at the node level")
 	flags.StringToString("eni-exclude-interface-tags", c.ENIExcludeInterfaceTags, "List of tags to use when excluding ENIs for Cilium IP allocation at the node level")
 	flags.StringSlice("eni-subnet-ids", c.ENISubnetIDs, "List of subnet ids to use when evaluating what AWS subnets to use for ENI and IP allocation at the node level")

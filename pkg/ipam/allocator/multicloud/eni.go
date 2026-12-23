@@ -9,6 +9,11 @@ import ipamTypes "github.com/cilium/cilium/pkg/ipam/types"
 type ENI struct {
 	NetworkInterfaceID string
 	Primary            bool
+	// Number is the provider's device index. A non-primary NIC with no
+	// reported number is eligible for index 1, never for higher thresholds.
+	Number int
+	// GCP previously exposed nic0 only on single-NIC instances.
+	singleGCPNIC       bool
 	PrivateIPAddresses []PrivateIP
 	SecurityGroups     []string
 }

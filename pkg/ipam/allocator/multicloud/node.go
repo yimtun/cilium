@@ -14,15 +14,11 @@ import (
 	ipamTypes "github.com/cilium/cilium/pkg/ipam/types"
 	v2 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2"
 	"github.com/cilium/cilium/pkg/lock"
+	multiCloudTypes "github.com/cilium/cilium/pkg/multicloud/eni/types"
 	"github.com/cilium/cilium/pkg/multicloud/metadata"
 )
 
 const nodeInternalIPType = "InternalIP"
-
-const (
-	maxSecondaryIPsPerENI       = 6
-	maxSecondaryENIsPerInstance = 4
-)
 
 // Node represents a single cloud VM node and implements ipam.NodeOperations.
 type Node struct {
@@ -49,10 +45,45 @@ func (n *Node) UpdatedNode(obj *v2.CiliumNode) {
 
 func (n *Node) PopulateStatusFields(resource *v2.CiliumNode) {}
 
-// Caller must hold n.mutex. Only this model uses the existing primary ENI.
-func (n *Node) usesPrimaryENI() bool {
-	spec := n.k8sObj.Spec.MultiCloud
-	return spec.CloudProvider == metadata.CloudProviderTencent && spec.InstanceType == "BMI5.24XLARGE384"
+// eligible applies the per-node threshold after regional discovery. A nil
+// threshold preserves each provider's existing policy. The primary IP of
+// every selected interface is still excluded by managesIP.
+func (n *Node) eligible(e *ENI) bool {
+	first := n.k8sObj.Spec.ENI.FirstInterfaceIndex
+	if n.clientKey.CloudProvider == metadata.CloudProviderOpenStack {
+		// Neutron reports ports, not attachment indices.
+		return first == nil || *first == 0
+	}
+	// A single-interface configuration must also exclude cached secondary NICs.
+	if !e.Primary && n.secondaryENILimit() == 0 {
+		return false
+	}
+	if first == nil {
+		return !e.Primary || e.singleGCPNIC
+	}
+	if e.Primary {
+		return *first == 0
+	}
+	return *first <= 1 || e.Number >= *first
+}
+
+func (n *Node) mayCreateENI() bool {
+	if n.secondaryENILimit() == 0 {
+		return false
+	}
+	first := n.k8sObj.Spec.ENI.FirstInterfaceIndex
+	if first != nil && (*first < 0 || *first > 2147483647) {
+		return false
+	}
+	switch n.clientKey.CloudProvider {
+	case metadata.CloudProviderAWS:
+		return true
+	case metadata.CloudProviderTencent, metadata.CloudProviderAliyun:
+		// Their attach APIs here cannot guarantee a particular device index.
+		return first == nil || *first <= 1
+	default:
+		return false
+	}
 }
 
 // forEachENI visits the interfaces used for Pod addresses on this node.
@@ -66,9 +97,8 @@ func (n *Node) forEachENI(visit func(*ENI)) error {
 		// Some providers list only secondary ENIs. New nodes may have none.
 		return nil
 	}
-	primary := n.usesPrimaryENI()
 	return instances.ForeachInterface(n.instanceID, func(_, _ string, rev ipamTypes.InterfaceRevision) error {
-		if e, ok := rev.Resource.(*ENI); ok && e.Primary == primary {
+		if e, ok := rev.Resource.(*ENI); ok && n.eligible(e) {
 			visit(e)
 		}
 		return nil
@@ -76,26 +106,34 @@ func (n *Node) forEachENI(visit func(*ENI)) error {
 }
 
 func (n *Node) managesIP(e *ENI, ip PrivateIP) bool {
-	if ip.Primary {
+	if ip.Primary || ip.PrivateIpAddress == getInternalIP(n.k8sObj) {
 		return false
 	}
-	if !e.Primary {
+	if !e.Primary || e.singleGCPNIC {
 		return true
 	}
 	addr := ip.PrivateIpAddress
-	return addr != getInternalIP(n.k8sObj) && (n.k8sObj.Spec.IPAM.Pool[addr].Resource == e.NetworkInterfaceID ||
-		n.pending[addr] == e.NetworkInterfaceID)
+	return n.k8sObj.Spec.IPAM.Pool[addr].Resource == e.NetworkInterfaceID ||
+		n.pending[addr] == e.NetworkInterfaceID
 }
 
-// getSecurityGroupsFromCache returns security groups from an existing cilium-eni
+// checkENICapacityAndGetSecurityGroups returns security groups from an existing cilium-eni
 // in the instance cache, avoiding a cloud API call on subsequent ENI creations.
-func (n *Node) getSecurityGroupsFromCache() ([]string, error) {
+func (n *Node) checkENICapacityAndGetSecurityGroups() ([]string, error) {
 	var sgs []string
+	// Recheck the limit in case the cache changed after PrepareIPAllocation.
+	secondary := 0
 	err := n.forEachENI(func(e *ENI) {
+		if !e.Primary {
+			secondary++
+		}
 		if len(e.SecurityGroups) > 0 {
 			sgs = e.SecurityGroups
 		}
 	})
+	if err == nil && secondary >= n.secondaryENILimit() {
+		return nil, fmt.Errorf("secondary ENI limit reached on %s", n.instanceID)
+	}
 	return sgs, err
 }
 
@@ -112,12 +150,13 @@ func getInternalIP(node *v2.CiliumNode) string {
 // CreateInterface creates a new ENI and attaches it to the node.
 func (n *Node) CreateInterface(ctx context.Context, allocation *ipam.AllocationAction, scopedLog *slog.Logger) (int, string, error) {
 	n.mutex.RLock()
-	if n.usesPrimaryENI() {
+	if !n.mayCreateENI() {
 		n.mutex.RUnlock()
-		return 0, "", fmt.Errorf("cannot create a secondary ENI in primary ENI mode")
+		return 0, "", fmt.Errorf("interface selection does not allow dynamic ENI creation")
 	}
 	key, obj := n.clientKey, n.k8sObj
-	securityGroups, err := n.getSecurityGroupsFromCache()
+	count := min(allocation.IPv4.MaxIPsToAllocate, n.secondaryIPLimit())
+	securityGroups, err := n.checkENICapacityAndGetSecurityGroups()
 	n.mutex.RUnlock()
 	if err != nil {
 		return 0, "", err
@@ -138,7 +177,10 @@ func (n *Node) CreateInterface(ctx context.Context, allocation *ipam.AllocationA
 		}
 	}
 
-	eniID, eni, err := client.CreateNetworkInterface(ctx, maxSecondaryIPsPerENI, vpcID, subnetID, securityGroups)
+	if count <= 0 {
+		return 0, "", fmt.Errorf("no addresses requested for new ENI on %s", n.instanceID)
+	}
+	eniID, eni, err := client.CreateNetworkInterface(ctx, count, vpcID, subnetID, securityGroups)
 	if err != nil {
 		return 0, "", err
 	}
@@ -146,7 +188,17 @@ func (n *Node) CreateInterface(ctx context.Context, allocation *ipam.AllocationA
 	if err := client.WaitENIAvailable(ctx, eniID); err != nil {
 		return 0, "", err
 	}
-	if err := client.AttachNetworkInterface(ctx, n.instanceID, eniID); err != nil {
+	if aws, ok := client.(*awsClient); ok {
+		first := int32(1)
+		if idx := obj.Spec.ENI.FirstInterfaceIndex; idx != nil {
+			first = max(first, int32(*idx))
+		}
+		eni.Number, err = aws.attachAt(ctx, n.instanceID, eniID, first)
+		eni.Primary = false
+	} else {
+		err = client.AttachNetworkInterface(ctx, n.instanceID, eniID)
+	}
+	if err != nil {
 		return 0, "", err
 	}
 	if err := client.WaitENIAttached(ctx, eniID); err != nil {
@@ -154,7 +206,7 @@ func (n *Node) CreateInterface(ctx context.Context, allocation *ipam.AllocationA
 	}
 
 	n.manager.updateENI(n.instanceID, eni)
-	return maxSecondaryIPsPerENI, eniID, nil
+	return count, eniID, nil
 }
 
 // ResyncInterfacesAndIPs retrieves the available secondary IPs from the instance cache.
@@ -174,8 +226,8 @@ func (n *Node) ResyncInterfacesAndIPs(ctx context.Context, scopedLog *slog.Logge
 	if err != nil {
 		return nil, stats.InterfaceStats{}, err
 	}
-	if n.usesPrimaryENI() && !found {
-		return nil, stats.InterfaceStats{}, fmt.Errorf("primary ENI not found for %s", n.instanceID)
+	if !found && !n.mayCreateENI() {
+		return nil, stats.InterfaceStats{}, fmt.Errorf("no eligible ENI for %s, check firstInterfaceIndex and attached interfaces", n.instanceID)
 	}
 	return available, stats.InterfaceStats{}, nil
 }
@@ -187,19 +239,18 @@ func (n *Node) PrepareIPAllocation(scopedLog *slog.Logger) (*ipam.AllocationActi
 	defer n.mutex.RUnlock()
 
 	// Wait for the previous batch to reach the pool before requesting more.
-	if n.usesPrimaryENI() && len(n.pending) != 0 {
+	if len(n.pending) != 0 {
 		return a, nil
 	}
 	eniCount := 0
+	var selected *ENI
 	err := n.forEachENI(func(e *ENI) {
-		eniCount++
-		available := maxSecondaryIPsPerENI
-		for _, ip := range e.PrivateIPAddresses {
-			if n.managesIP(e, ip) {
-				available--
-			}
+		if !e.Primary {
+			eniCount++
 		}
-		if available > 0 && a.InterfaceID == "" {
+		available := n.remainingIPs(e)
+		if available > 0 && (selected == nil || (n.k8sObj.Spec.ENI.FirstInterfaceIndex != nil && interfaceBefore(e, selected))) {
+			selected = e
 			a.InterfaceID = e.NetworkInterfaceID
 			a.IPv4.AvailableForAllocation = available
 		}
@@ -208,37 +259,66 @@ func (n *Node) PrepareIPAllocation(scopedLog *slog.Logger) (*ipam.AllocationActi
 		return nil, err
 	}
 
-	if !n.usesPrimaryENI() && a.InterfaceID == "" && eniCount < maxSecondaryENIsPerInstance {
+	if n.mayCreateENI() && a.InterfaceID == "" && eniCount < n.secondaryENILimit() {
 		a.EmptyInterfaceSlots = 1
 	}
 	return a, nil
 }
 
+// Prefer the lowest eligible index when explicitly configured.
+func interfaceBefore(a, b *ENI) bool {
+	if a.Primary != b.Primary {
+		return a.Primary
+	}
+	if a.Number != b.Number {
+		return a.Number < b.Number
+	}
+	return a.NetworkInterfaceID < b.NetworkInterfaceID
+}
+
+// Caller must hold n.mutex. A resize may change the limit between
+// planning an allocation and sending the request to the provider.
+func (n *Node) remainingIPs(e *ENI) int {
+	available := n.secondaryIPLimit()
+	for _, ip := range e.PrivateIPAddresses {
+		if !ip.Primary {
+			available--
+		}
+	}
+	return max(0, available)
+}
+
 // Recheck readiness when executing an action planned before a failed refresh.
-func (n *Node) ipClient(ctx context.Context) (CloudAPI, bool, error) {
+func (n *Node) ipClient(ctx context.Context, id string) (CloudAPI, bool, int, error) {
 	n.mutex.RLock()
-	primary := n.usesPrimaryENI()
-	_, err := n.manager.snapshot(n.k8sObj)
+	var selected *ENI
+	remaining := 0
+	err := n.forEachENI(func(e *ENI) {
+		if e.NetworkInterfaceID == id {
+			selected = e
+			remaining = n.remainingIPs(e)
+		}
+	})
 	n.mutex.RUnlock()
 	if err != nil {
-		return nil, false, err
+		return nil, false, 0, err
+	}
+	if selected == nil {
+		return nil, false, 0, fmt.Errorf("ENI %s no longer eligible on %s", id, n.instanceID)
 	}
 	client, err := n.manager.allocator.getOrCreateClient(ctx, n.clientKey)
-	return client, primary, err
+	return client, selected.Primary && !selected.singleGCPNIC, remaining, err
 }
 
 // AllocateIPs assigns secondary IPs to an existing ENI.
 func (n *Node) AllocateIPs(ctx context.Context, a *ipam.AllocationAction) error {
-	client, primary, err := n.ipClient(ctx)
+	client, primary, remaining, err := n.ipClient(ctx, a.InterfaceID)
 	if err != nil {
 		return err
 	}
-	count := a.IPv4.MaxIPsToAllocate
-	if primary {
-		count = min(count, a.IPv4.AvailableForAllocation)
-		if count <= 0 || a.InterfaceID == "" {
-			return fmt.Errorf("no primary ENI capacity for %s", n.instanceID)
-		}
+	count := min(a.IPv4.MaxIPsToAllocate, a.IPv4.AvailableForAllocation, remaining)
+	if count <= 0 || a.InterfaceID == "" {
+		return fmt.Errorf("no ENI capacity for %s", n.instanceID)
 	}
 	ips, err := client.AssignPrivateIpAddresses(ctx, a.InterfaceID, count)
 	if err != nil || !primary {
@@ -290,7 +370,7 @@ func (n *Node) PrepareIPRelease(excessIPs int, scopedLog *slog.Logger) *ipam.Rel
 
 // ReleaseIPs releases secondary IPs from an ENI.
 func (n *Node) ReleaseIPs(ctx context.Context, r *ipam.ReleaseAction) error {
-	client, primary, err := n.ipClient(ctx)
+	client, primary, _, err := n.ipClient(ctx, r.InterfaceID)
 	if err != nil {
 		return err
 	}
@@ -331,12 +411,43 @@ func (n *Node) ReleaseIPPrefixes(ctx context.Context, r *ipam.ReleaseAction) err
 func (n *Node) GetMaximumAllocatableIPv4() int {
 	n.mutex.RLock()
 	defer n.mutex.RUnlock()
-	if n.usesPrimaryENI() {
-		return maxSecondaryIPsPerENI
+	interfaces := n.secondaryENILimit()
+	first := n.k8sObj.Spec.ENI.FirstInterfaceIndex
+	if (first != nil && *first == 0) || (first == nil && (n.clientKey.CloudProvider == metadata.CloudProviderGCP || n.clientKey.CloudProvider == metadata.CloudProviderOpenStack)) {
+		interfaces++
 	}
-	return maxSecondaryENIsPerInstance * maxSecondaryIPsPerENI
+	if !n.mayCreateENI() {
+		count := 0
+		if err := n.forEachENI(func(*ENI) { count++ }); err == nil {
+			interfaces = min(interfaces, count)
+		}
+	}
+	return interfaces * n.secondaryIPLimit()
 }
 
-func (n *Node) GetMinimumAllocatableIPv4() int { return maxSecondaryIPsPerENI }
+func (n *Node) GetMinimumAllocatableIPv4() int { return multiCloudTypes.DefaultPreAllocate }
+
+// Reserve slot zero for the primary NIC even when it can host Pod IPs.
+// A higher starting index also reserves the skipped secondary slots.
+func (n *Node) secondaryENILimit() int {
+	total := n.k8sObj.Spec.MultiCloud.MaxInterfaces
+	if total == 0 {
+		total = multiCloudTypes.DefaultMaxInterfaces
+	}
+	first := 1
+	if index := n.k8sObj.Spec.ENI.FirstInterfaceIndex; index != nil {
+		first = max(first, *index)
+	}
+	return max(0, total-first)
+}
+
+func (n *Node) secondaryIPLimit() int {
+	total := n.k8sObj.Spec.MultiCloud.MaxIPv4PerInterface
+	if total == 0 {
+		total = multiCloudTypes.DefaultMaxIPv4PerInterface
+	}
+	// The primary address consumes a slot even if cloud discovery omits it.
+	return total - 1
+}
 
 func (n *Node) IsPrefixDelegated() bool { return false }

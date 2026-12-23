@@ -6,6 +6,7 @@ package multicloud
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/aliyun/alibaba-cloud-sdk-go/services/ecs"
@@ -62,7 +63,7 @@ func (c *alibabaClient) GetInstances(ctx context.Context) (*ipamTypes.InstanceMa
 	dst := ipamTypes.NewInstanceMap()
 	raw.ForeachInterface("", func(instanceID, _ string, rev ipamTypes.InterfaceRevision) error {
 		aliENI, ok := rev.Resource.(*eniTypes.ENI)
-		if !ok || aliENI.Type == eniTypes.ENITypePrimary {
+		if !ok {
 			return nil
 		}
 		dst.Update(instanceID, ipamTypes.InterfaceRevision{Resource: convertAlibabaENI(aliENI)})
@@ -87,7 +88,7 @@ func (c *alibabaClient) GetInstance(ctx context.Context, instanceID string) (*ip
 	dst := &ipamTypes.Instance{Interfaces: make(map[string]ipamTypes.InterfaceRevision)}
 	for id, rev := range raw.Interfaces {
 		aliENI, ok := rev.Resource.(*eniTypes.ENI)
-		if !ok || aliENI.Type == eniTypes.ENITypePrimary {
+		if !ok {
 			continue
 		}
 		dst.Interfaces[id] = ipamTypes.InterfaceRevision{Resource: convertAlibabaENI(aliENI)}
@@ -153,9 +154,11 @@ func convertAlibabaENI(src *eniTypes.ENI) *ENI {
 			Primary:          p.Primary,
 		})
 	}
+	number, _ := strconv.Atoi(src.Tags["cilium-eni-index"])
 	return &ENI{
+		Primary:            src.Type == eniTypes.ENITypePrimary,
+		Number:             number,
 		NetworkInterfaceID: src.NetworkInterfaceID,
 		PrivateIPAddresses: ips,
 	}
 }
-

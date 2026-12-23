@@ -55,7 +55,7 @@ func (c *awsClient) GetInstances(ctx context.Context) (*ipamTypes.InstanceMap, e
 	dst := ipamTypes.NewInstanceMap()
 	raw.ForeachInterface("", func(instanceID, _ string, rev ipamTypes.InterfaceRevision) error {
 		awsENI, ok := rev.Resource.(*awsTypes.ENI)
-		if !ok || awsENI.Number == 0 {
+		if !ok {
 			return nil
 		}
 		dst.Update(instanceID, ipamTypes.InterfaceRevision{Resource: convertAWSENI(awsENI)})
@@ -72,7 +72,7 @@ func (c *awsClient) GetInstance(ctx context.Context, instanceID string) (*ipamTy
 	dst := &ipamTypes.Instance{Interfaces: make(map[string]ipamTypes.InterfaceRevision)}
 	for id, rev := range raw.Interfaces {
 		awsENI, ok := rev.Resource.(*awsTypes.ENI)
-		if !ok || awsENI.Number == 0 {
+		if !ok {
 			continue
 		}
 		dst.Interfaces[id] = ipamTypes.InterfaceRevision{Resource: convertAWSENI(awsENI)}
@@ -119,12 +119,17 @@ func (c *awsClient) WaitENIAvailable(_ context.Context, _ string) error {
 }
 
 func (c *awsClient) AttachNetworkInterface(ctx context.Context, instanceID, eniID string) error {
-	index, err := c.nextDeviceIndex(ctx, instanceID)
+	_, err := c.attachAt(ctx, instanceID, eniID, 1)
+	return err
+}
+
+func (c *awsClient) attachAt(ctx context.Context, instanceID, eniID string, first int32) (int, error) {
+	index, err := c.nextDeviceIndex(ctx, instanceID, first)
 	if err != nil {
-		return fmt.Errorf("aws: find next device index: %w", err)
+		return 0, fmt.Errorf("aws: find next device index: %w", err)
 	}
 	_, err = c.client.AttachNetworkInterface(ctx, index, instanceID, eniID)
-	return err
+	return int(index), err
 }
 
 func (c *awsClient) WaitENIAttached(ctx context.Context, eniID string) error {
@@ -156,8 +161,8 @@ func (c *awsClient) UnassignPrivateIpAddresses(ctx context.Context, eniID string
 }
 
 // nextDeviceIndex describes the instance's current ENIs and returns the first
-// unoccupied device index starting from 1 (index 0 is the primary interface).
-func (c *awsClient) nextDeviceIndex(ctx context.Context, instanceID string) (int32, error) {
+// unoccupied device index at or above the requested minimum.
+func (c *awsClient) nextDeviceIndex(ctx context.Context, instanceID string, first int32) (int32, error) {
 	out, err := c.rawEC2.DescribeInstances(ctx, &ec2sdk.DescribeInstancesInput{
 		InstanceIds: []string{instanceID},
 	})
@@ -165,7 +170,7 @@ func (c *awsClient) nextDeviceIndex(ctx context.Context, instanceID string) (int
 		return 0, err
 	}
 	if len(out.Reservations) == 0 || len(out.Reservations[0].Instances) == 0 {
-		return 1, nil
+		return first, nil
 	}
 	used := make(map[int32]bool)
 	for _, iface := range out.Reservations[0].Instances[0].NetworkInterfaces {
@@ -173,11 +178,12 @@ func (c *awsClient) nextDeviceIndex(ctx context.Context, instanceID string) (int
 			used[*iface.Attachment.DeviceIndex] = true
 		}
 	}
-	for i := int32(1); ; i++ {
+	for i := first; i > 0; i++ {
 		if !used[i] {
 			return i, nil
 		}
 	}
+	return 0, fmt.Errorf("no available device index")
 }
 
 func convertAWSENI(src *awsTypes.ENI) *ENI {
@@ -186,11 +192,15 @@ func convertAWSENI(src *awsTypes.ENI) *ENI {
 	}
 	ips := []PrivateIP{{PrivateIpAddress: src.IP, Primary: true}}
 	for _, addr := range src.Addresses {
+		if addr == src.IP {
+			continue
+		}
 		ips = append(ips, PrivateIP{PrivateIpAddress: addr, Primary: false})
 	}
 	return &ENI{
 		NetworkInterfaceID: src.ID,
+		Primary:            src.Number == 0,
+		Number:             src.Number,
 		PrivateIPAddresses: ips,
 	}
 }
-

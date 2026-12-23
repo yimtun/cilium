@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-
 	"strings"
 
 	mc "github.com/cilium/cilium/pkg/multicloud/eni/types"
@@ -31,8 +30,29 @@ type regionalAddress struct {
 	Labels                                                            map[string]string
 	Users                                                             []string
 }
+
+const gcpEIPProtocol = "L3_DEFAULT"
+
 type forwardingRule struct {
 	Name, Description, IPAddress, IPProtocol, PortRange, Target, LoadBalancingScheme string
+	AllPorts                                                                         bool
+	Ports                                                                            []string
+}
+
+// Keep existing TCP leases valid until normal disassociation. Recreating a
+// forwarding rule during an operator upgrade would interrupt active traffic.
+func (f forwardingRule) matchesProtocol() bool {
+	if len(f.Ports) != 0 {
+		return false
+	}
+	switch f.IPProtocol {
+	case gcpEIPProtocol:
+		return f.AllPorts && f.PortRange == ""
+	case "TCP":
+		return !f.AllPorts && f.PortRange == "1-65535"
+	default:
+		return false
+	}
 }
 
 func (g *gcpEIPs) base() string          { return "/projects/" + g.project + "/regions/" + g.region }
@@ -70,7 +90,7 @@ func (g *gcpEIPs) list(ctx context.Context, cluster string) (map[string]address,
 					return nil, err
 				}
 				fields := strings.Fields(f.Description)
-				if len(fields) == 5 && fields[0] == "cilium-multicloud" && fields[1] == cluster && fields[2] == a.owner && f.IPAddress == a.public && f.IPProtocol == "TCP" && f.PortRange == "1-65535" && f.LoadBalancingScheme == "EXTERNAL" {
+				if len(fields) == 5 && fields[0] == "cilium-multicloud" && fields[1] == cluster && fields[2] == a.owner && f.IPAddress == a.public && f.matchesProtocol() && f.LoadBalancingScheme == "EXTERNAL" {
 					id, nic, err := gcpParseENIID(fields[3])
 					if err != nil || nic != "nic0" {
 						return nil, fmt.Errorf("invalid target %s", fields[3])
@@ -149,8 +169,8 @@ func (g *gcpEIPs) associate(ctx context.Context, b mc.EIPBinding, ip, instance s
 		return err
 	}
 	target := g.target(instance)
-	return g.mutate(ctx, http.MethodPost, "/forwardingRules", map[string]string{
-		"name": g.rule(b.PublicIP), "IPAddress": b.PublicIP, "IPProtocol": "TCP", "portRange": "1-65535",
+	return g.mutate(ctx, http.MethodPost, "/forwardingRules", map[string]any{
+		"name": g.rule(b.PublicIP), "IPAddress": b.PublicIP, "IPProtocol": gcpEIPProtocol, "allPorts": true,
 		"target": gcpComputeBase + target, "loadBalancingScheme": "EXTERNAL", "networkTier": "PREMIUM",
 		"description": strings.Join([]string{"cilium-multicloud", b.Cluster, b.OwnerTag, b.ENIID, ip}, " "),
 	})

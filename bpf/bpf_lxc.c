@@ -53,6 +53,7 @@
 #include "lib/encap.h"
 #include "lib/eps.h"
 #include "lib/nat.h"
+#include "lib/mc_eip.h"
 #include "lib/fib.h"
 #include "lib/nodeport.h"
 #include "lib/policy_log.h"
@@ -1210,6 +1211,20 @@ ipv4_forward_to_destination(struct __ctx_buff *ctx, struct iphdr *ip4,
 	 */
 	if (CONFIG(enable_identity_mark))
 		set_identity_mark(ctx, SECLABEL_IPV4, MARK_MAGIC_IDENTITY);
+
+#ifdef MC_EIP_ENABLED
+	if (!hairpin_flow && !from_l7lb && !ct_state->rev_nat_index) {
+		void *data, *data_end;
+
+		ret = mc_eip_translate(ctx, ip4, MC_EIP_LOCAL);
+		if (ret < 0)
+			return ret;
+		if (!revalidate_data(ctx, &data, &data_end, &ip4))
+			return DROP_INVALID;
+		if (ret > 0 && !lookup_ip4_endpoint(ip4))
+			return DROP_NO_FIB;
+	}
+#endif
 
 	/* Allow a hairpin packet to be redirected even if ENABLE_ROUTING is
 	 * disabled (for example, with per-endpoint routes). Otherwise, the

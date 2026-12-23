@@ -20,6 +20,9 @@ type ENI struct {
 
 // PrivateIP holds a private IP address and whether it is the primary IP.
 type PrivateIP struct {
+	// Public associations are never adopted from a shared interface by discovery.
+	AddressID        string
+	PublicIP         string
 	PrivateIpAddress string
 	Primary          bool
 }

@@ -90,6 +90,13 @@ var (
 	cacheMu             sync.RWMutex
 )
 
+// CachedCloudProvider never performs I/O during datapath configuration.
+func CachedCloudProvider() string {
+	cacheMu.RLock()
+	defer cacheMu.RUnlock()
+	return cachedCloudProvider
+}
+
 func WarmCloudProviderCache(provider string) {
 	cacheMu.Lock()
 	cachedCloudProvider = provider

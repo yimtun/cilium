@@ -496,6 +496,10 @@ type EncryptionSpec struct {
 
 // NodeStatus is the status of a node.
 type NodeStatus struct {
+	// MultiCloud holds private IP reservations for asynchronous Pod EIP bindings.
+	// +kubebuilder:validation:Optional
+	MultiCloud multiCloudTypes.Status `json:"multi-cloud,omitempty"`
+
 	// ENI is the AWS ENI specific status of the node.
 	//
 	// +kubebuilder:validation:Optional

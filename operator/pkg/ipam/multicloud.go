@@ -17,6 +17,7 @@ import (
 	ipamOption "github.com/cilium/cilium/pkg/ipam/option"
 	k8sClient "github.com/cilium/cilium/pkg/k8s/client"
 	"github.com/cilium/cilium/pkg/option"
+	"github.com/cilium/cilium/pkg/time"
 )
 
 func init() {
@@ -58,12 +59,19 @@ func startMultiCloudAllocator(p multiCloudParams) {
 					return fmt.Errorf("unable to init MultiCloud allocator: %w", err)
 				}
 
+				eips, err := alloc.NewEIPController(ctx, p.Clientset.CoreV1(), p.Clientset.AppsV1(), p.Clientset.CiliumV2().CiliumNodes())
+				if err != nil {
+					return err
+				}
 				nm, err := alloc.Start(ctx, &ciliumNodeUpdateImplementation{p.Clientset}, p.IPAMMetrics)
 				if err != nil {
 					return fmt.Errorf("unable to start MultiCloud allocator: %w", err)
 				}
 
 				p.JobGroup.Add(p.NodeWatcherFactory(nm))
+				if eips != nil {
+					p.JobGroup.Add(job.Timer("multicloud-eip", eips.Reconcile, 5*time.Second))
+				}
 				return nil
 			},
 		},

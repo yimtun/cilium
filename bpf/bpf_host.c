@@ -44,6 +44,7 @@
 #include "lib/drop.h"
 #include "lib/encap.h"
 #include "lib/nat.h"
+#include "lib/mc_eip.h"
 #include "lib/lb.h"
 #include "lib/nodeport.h"
 #include "lib/nodeport_egress.h"
@@ -620,9 +621,19 @@ handle_ipv4(struct __ctx_buff *ctx, __u32 secctx __maybe_unused,
 	if (!from_host) {
 		if (!ctx_skip_nodeport(ctx)) {
 			bool is_dsr = false;
+			int ret;
 
-			int ret = nodeport_lb4(ctx, ip4, ETH_HLEN, secctx, punt_to_stack,
-					       ext_err, &is_dsr);
+#ifdef MC_EIP_ENABLED
+			ret = mc_eip_translate(ctx, ip4, MC_EIP_INGRESS);
+			if (ret < 0)
+				return ret;
+			if (!revalidate_data(ctx, &data, &data_end, &ip4))
+				return DROP_INVALID;
+			if (ret > 0)
+				goto mc_eip_deliver;
+#endif
+			ret = nodeport_lb4(ctx, ip4, ETH_HLEN, secctx, punt_to_stack,
+					   ext_err, &is_dsr);
 
 			/* nodeport_lb4() returns with TC_ACT_REDIRECT for
 			 * traffic to L7 LB. Policy enforcement needs to take
@@ -638,6 +649,9 @@ handle_ipv4(struct __ctx_buff *ctx, __u32 secctx __maybe_unused,
 	}
 #endif /* ENABLE_NODEPORT */
 
+#ifdef MC_EIP_ENABLED
+mc_eip_deliver:
+#endif
 #ifdef ENABLE_HOST_FIREWALL
 	if (from_host) {
 		/* We're on the egress path of cilium_host. */
@@ -1502,6 +1516,22 @@ skip_host_firewall:
 
 #ifdef ENABLE_NODEPORT
 	if (!ctx_snat_done(ctx) && !ctx_is_overlay(ctx) && !ctx_is_encrypt(ctx)) {
+#ifdef MC_EIP_ENABLED
+		if (proto == bpf_htons(ETH_P_IP)) {
+			void *data, *data_end;
+			struct iphdr *ip4;
+
+			if (!revalidate_data(ctx, &data, &data_end, &ip4))
+				return DROP_INVALID;
+			ret = mc_eip_translate(ctx, ip4, MC_EIP_EGRESS);
+			if (ret < 0)
+				goto drop_err;
+			if (ret > 0) {
+				ret = CTX_ACT_OK;
+				goto mc_eip_done;
+			}
+		}
+#endif
 		/*
 		 * handle_nat_fwd tail calls in the majority of cases,
 		 * so control might never return to this program.
@@ -1512,6 +1542,9 @@ skip_host_firewall:
 	}
 #endif
 
+#ifdef MC_EIP_ENABLED
+mc_eip_done:
+#endif
 #ifdef ENABLE_HEALTH_CHECK
 exit:
 #endif

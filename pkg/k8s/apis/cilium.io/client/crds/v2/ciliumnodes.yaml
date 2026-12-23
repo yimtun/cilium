@@ -825,6 +825,50 @@ spec:
                       and are in use.
                     type: object
                 type: object
+              multi-cloud:
+                description: MultiCloud holds private IP reservations for asynchronous Pod EIP bindings.
+                properties:
+                  eips:
+                    type: object
+                    additionalProperties:
+                      type: object
+                      properties:
+                        cluster:
+                          type: string
+                        pool:
+                          type: string
+                        owner:
+                          type: string
+                        pod-uid:
+                          type: string
+                        owner-tag:
+                          type: string
+                        eni-id:
+                          type: string
+                        eip-id:
+                          type: string
+                        public-ip:
+                          type: string
+                        phase:
+                          type: string
+                        nat-updated-at:
+                          format: int64
+                          type: integer
+                        nat-peers:
+                          type: string
+                        acknowledged:
+                          type: boolean
+                      required:
+                      - cluster
+                      - eip-id
+                      - eni-id
+                      - owner
+                      - owner-tag
+                      - phase
+                      - pod-uid
+                      - pool
+                      - public-ip
+                type: object
             type: object
         required:
         - metadata

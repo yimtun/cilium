@@ -280,14 +280,13 @@ func parseTencentENI(iface *tcVpc.NetworkInterface) *ENI {
 		if ip == nil || ip.PrivateIpAddress == nil {
 			continue
 		}
-		// On a shared primary ENI, never offer an address with unknown
-		// ownership or a separately associated public IP.
-		if eni.Primary && (ip.Primary == nil || (ip.AddressId != nil && *ip.AddressId != "") ||
-			(ip.PublicIpAddress != nil && *ip.PublicIpAddress != "")) {
+		if ip.Primary == nil {
 			continue
 		}
 		primary := ip.Primary != nil && *ip.Primary
 		eni.PrivateIPAddresses = append(eni.PrivateIPAddresses, PrivateIP{
+			AddressID:        stringValue(ip.AddressId),
+			PublicIP:         stringValue(ip.PublicIpAddress),
 			PrivateIpAddress: *ip.PrivateIpAddress,
 			Primary:          primary,
 		})
@@ -302,3 +301,10 @@ func parseTencentENI(iface *tcVpc.NetworkInterface) *ENI {
 
 func strPtr(s string) *string    { return &s }
 func uint64Ptr(u uint64) *uint64 { return &u }
+
+func stringValue(p *string) string {
+	if p != nil {
+		return *p
+	}
+	return ""
+}

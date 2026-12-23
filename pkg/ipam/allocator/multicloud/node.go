@@ -109,6 +109,12 @@ func (n *Node) managesIP(e *ENI, ip PrivateIP) bool {
 	if ip.Primary || ip.PrivateIpAddress == getInternalIP(n.k8sObj) {
 		return false
 	}
+	if ip.AddressID != "" || ip.PublicIP != "" {
+		b, held := n.k8sObj.Status.MultiCloud.EIPs[ip.PrivateIpAddress]
+		return held && b.EIPID != "" && b.PublicIP != "" && b.ENIID == e.NetworkInterfaceID &&
+			(ip.AddressID == "" || b.EIPID == ip.AddressID) &&
+			(ip.PublicIP == "" || b.PublicIP == ip.PublicIP)
+	}
 	if !e.Primary || e.singleGCPNIC {
 		return true
 	}
@@ -356,6 +362,9 @@ func (n *Node) PrepareIPRelease(excessIPs int, scopedLog *slog.Logger) *ipam.Rel
 			if len(r.IPsToRelease) >= excessIPs {
 				break
 			}
+			if _, held := n.k8sObj.Status.MultiCloud.EIPs[ip.PrivateIpAddress]; held {
+				continue
+			}
 			if _, used := n.k8sObj.Status.IPAM.Used[ip.PrivateIpAddress]; !used && n.managesIP(e, ip) {
 				r.InterfaceID = e.NetworkInterfaceID
 				r.IPsToRelease = append(r.IPsToRelease, ip.PrivateIpAddress)
@@ -370,6 +379,14 @@ func (n *Node) PrepareIPRelease(excessIPs int, scopedLog *slog.Logger) *ipam.Rel
 
 // ReleaseIPs releases secondary IPs from an ENI.
 func (n *Node) ReleaseIPs(ctx context.Context, r *ipam.ReleaseAction) error {
+	n.mutex.RLock()
+	for _, ip := range r.IPsToRelease {
+		if _, held := n.k8sObj.Status.MultiCloud.EIPs[ip]; held {
+			n.mutex.RUnlock()
+			return fmt.Errorf("refusing to release EIP-protected address %s", ip)
+		}
+	}
+	n.mutex.RUnlock()
 	client, primary, _, err := n.ipClient(ctx, r.InterfaceID)
 	if err != nil {
 		return err

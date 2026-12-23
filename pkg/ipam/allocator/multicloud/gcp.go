@@ -68,6 +68,8 @@ func newGCPClient(key ClientKey) (CloudAPI, error) {
 
 const gcpComputeBase = "https://compute.googleapis.com/compute/v1"
 
+var errGCPNotFound = fmt.Errorf("GCP resource not found")
+
 func (c *gcpClient) doGet(ctx context.Context, path string, out interface{}) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, gcpComputeBase+path, nil)
 	if err != nil {
@@ -78,6 +80,9 @@ func (c *gcpClient) doGet(ctx context.Context, path string, out interface{}) err
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return fmt.Errorf("GET %s: %w", path, errGCPNotFound)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("gcp: GET %s: status %d", path, resp.StatusCode)
 	}
@@ -91,12 +96,14 @@ type gcpInstanceListResp struct {
 }
 
 type gcpInstance struct {
+	CanIPForward      bool     `json:"canIpForward"`
 	ID                string   `json:"id"`
 	Name              string   `json:"name"`
 	NetworkInterfaces []gcpNIC `json:"networkInterfaces"`
 }
 
 type gcpNIC struct {
+	Network       string     `json:"network"`
 	Name          string     `json:"name"`
 	NetworkIP     string     `json:"networkIP"`
 	Subnetwork    string     `json:"subnetwork"`

@@ -30,6 +30,7 @@ import (
 	"github.com/cilium/cilium/pkg/defaults"
 	endpoint "github.com/cilium/cilium/pkg/endpoint/types"
 	"github.com/cilium/cilium/pkg/identity"
+	ipamOption "github.com/cilium/cilium/pkg/ipam/option"
 	"github.com/cilium/cilium/pkg/kpr"
 	"github.com/cilium/cilium/pkg/labels"
 	"github.com/cilium/cilium/pkg/loadbalancer"
@@ -43,6 +44,7 @@ import (
 	"github.com/cilium/cilium/pkg/maps/nodemap"
 	"github.com/cilium/cilium/pkg/maps/policymap"
 	"github.com/cilium/cilium/pkg/maps/vtep"
+	"github.com/cilium/cilium/pkg/multicloud/metadata"
 	"github.com/cilium/cilium/pkg/netns"
 	"github.com/cilium/cilium/pkg/node"
 	"github.com/cilium/cilium/pkg/option"
@@ -373,6 +375,11 @@ func (h *HeaderfileWriter) WriteNodeConfig(w io.Writer, cfg *config.Config) erro
 		}
 		if !option.Config.UnsafeDaemonConfigOption.EnableHostLegacyRouting {
 			cDefinesMap["ENABLE_HOST_ROUTING"] = "1"
+			if option.Config.IPAM == ipamOption.IPAMMultiCloud && option.Config.EnableIPv4 &&
+				!option.Config.EnableIPv4Masquerade && !option.Config.TunnelingEnabled() &&
+				metadata.CachedCloudProvider() == metadata.CloudProviderGCP {
+				cDefinesMap["ENABLE_MC_EIP"] = "1"
+			}
 		}
 	}
 

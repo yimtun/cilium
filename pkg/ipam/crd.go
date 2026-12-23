@@ -24,6 +24,7 @@ import (
 
 	alibabaCloud "github.com/cilium/cilium/pkg/alibabacloud/utils"
 	"github.com/cilium/cilium/pkg/cidr"
+	"github.com/cilium/cilium/pkg/datapath/eipnat"
 	"github.com/cilium/cilium/pkg/datapath/linux/sysctl"
 	"github.com/cilium/cilium/pkg/ip"
 	ipamOption "github.com/cilium/cilium/pkg/ipam/option"
@@ -70,6 +71,7 @@ type nodeStore struct {
 
 	// ownNode is the last known version of the own node resource
 	ownNode *ciliumv2.CiliumNode
+	eipNAT  *eipnat.Manager
 
 	// allocators is a list of allocators tied to this custom resource
 	allocators []*crdAllocator
@@ -373,6 +375,7 @@ func (n *nodeStore) hasMinimumIPsInPool(localNodeStore *node.LocalNodeStore) (mi
 func (n *nodeStore) deleteLocalNodeResource() {
 	n.mutex.Lock()
 	n.ownNode = nil
+	n.updateEIPNAT(nil)
 	n.mutex.Unlock()
 }
 
@@ -405,6 +408,20 @@ func (n *nodeStore) updateLocalNodeResource(node *ciliumv2.CiliumNode) {
 	}
 
 	releaseUpstreamSyncNeeded := false
+	if n.conf.IPAMMode() == ipamOption.IPAMMultiCloud {
+		n.updateEIPNAT(node)
+		for _, binding := range node.Status.MultiCloud.EIPs {
+			if !binding.Acknowledged && binding.NATUpdatedAt == 0 {
+				// The normal initial refresh handles reservations restored at startup.
+				select {
+				case <-n.restoreFinished:
+					n.refreshTrigger.TriggerWithReason("acknowledge EIP reservation")
+				default:
+				}
+				break
+			}
+		}
+	}
 	// ACK or NACK IPs marked for release by the operator
 	for ip, status := range n.ownNode.Status.IPAM.ReleaseIPs {
 		if n.ownNode.Spec.IPAM.Pool == nil {
@@ -480,7 +497,7 @@ func (n *nodeStore) updateLocalNodeResource(node *ciliumv2.CiliumNode) {
 		allocator.mutex.Unlock()
 		n.mutex.Lock()
 
-		if ok {
+		if _, protected := n.ownNode.Status.MultiCloud.EIPs[ip]; ok || protected {
 			// IP still in use, update the operator to stop releasing the IP.
 			n.ownNode.Status.IPAM.ReleaseIPs[ip] = ipamOption.IPAMDoNotRelease
 		} else {
@@ -534,6 +551,20 @@ func (n *nodeStore) refreshNode() error {
 	}
 
 	node := n.ownNode.DeepCopy()
+	if n.conf.IPAMMode() == ipamOption.IPAMMultiCloud && len(node.Status.MultiCloud.EIPs) > 0 {
+		// Read the result and its corresponding node snapshot under the same
+		// lock. Publish it with IPAM.Used in one resource-version guarded write.
+		gcp := node.Spec.MultiCloud.CloudProvider == multicloudMetadata.CloudProviderGCP
+		var result eipnat.Result
+		if gcp && n.eipNAT != nil {
+			result = n.eipNAT.Result()
+		}
+		for ip, b := range node.Status.MultiCloud.EIPs {
+			b.Acknowledged = !gcp || (result.UpdatedAt != 0 && result.Err == nil)
+			b.NATUpdatedAt = result.UpdatedAt
+			node.Status.MultiCloud.EIPs[ip] = b
+		}
+	}
 	staleCopyOfAllocators := make([]*crdAllocator, len(n.allocators))
 	copy(staleCopyOfAllocators, n.allocators)
 	n.mutex.RUnlock()
@@ -546,8 +577,7 @@ func (n *nodeStore) refreshNode() error {
 		a.mutex.RUnlock()
 	}
 
-	var err error
-	_, err = n.clientset.CiliumV2().CiliumNodes().UpdateStatus(context.TODO(), node, metav1.UpdateOptions{})
+	_, err := n.clientset.CiliumV2().CiliumNodes().UpdateStatus(context.TODO(), node, metav1.UpdateOptions{})
 
 	return err
 }
@@ -560,7 +590,7 @@ func (n *nodeStore) addAllocator(allocator *crdAllocator) {
 }
 
 // allocate checks if a particular IP can be allocated or return an error
-func (n *nodeStore) allocate(ip net.IP) (*ipamTypes.AllocationIP, error) {
+func (n *nodeStore) allocate(ip net.IP, restoringOwner string) (*ipamTypes.AllocationIP, error) {
 	n.mutex.RLock()
 	defer n.mutex.RUnlock()
 
@@ -572,6 +602,9 @@ func (n *nodeStore) allocate(ip net.IP) (*ipamTypes.AllocationIP, error) {
 		return nil, fmt.Errorf("No IPs available")
 	}
 
+	if binding, held := n.ownNode.Status.MultiCloud.EIPs[ip.String()]; held && (binding.Owner == "" || restoringOwner != binding.Owner+" [restored]") {
+		return nil, fmt.Errorf("IP %s reserved for a Pod EIP", ip)
+	}
 	if n.isIPInReleaseHandshake(ip.String()) {
 		return nil, fmt.Errorf("IP not available, marked or ready for release")
 	}
@@ -632,7 +665,7 @@ func (n *nodeStore) allocateNext(allocated ipamTypes.AllocationMap, family Famil
 	for ip, ipInfo := range n.ownNode.Spec.IPAM.Pool {
 		if _, ok := allocated[ip]; !ok {
 
-			if n.isIPInReleaseHandshake(ip) {
+			if _, held := n.ownNode.Status.MultiCloud.EIPs[ip]; held || n.isIPInReleaseHandshake(ip) {
 				continue // IP not available
 			}
 			if ipInfo.Owner != "" {
@@ -857,7 +890,7 @@ func (a *crdAllocator) Allocate(ip net.IP, owner string, pool Pool) (*Allocation
 		return nil, fmt.Errorf("IP already in use")
 	}
 
-	ipInfo, err := a.store.allocate(ip)
+	ipInfo, err := a.store.allocate(ip, "")
 	if err != nil {
 		return nil, err
 	}
@@ -886,7 +919,7 @@ func (a *crdAllocator) AllocateWithoutSyncUpstream(ip net.IP, owner string, pool
 		return nil, fmt.Errorf("IP already in use")
 	}
 
-	ipInfo, err := a.store.allocate(ip)
+	ipInfo, err := a.store.allocate(ip, owner)
 	if err != nil {
 		return nil, err
 	}

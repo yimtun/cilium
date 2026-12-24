@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -126,28 +127,36 @@ func (g *gcpEIPs) list(ctx context.Context, cluster string) (map[string]address,
 func (g *gcpEIPs) mutate(ctx context.Context, method, path string, body any) error {
 	return g.mutateAt(ctx, g.base(), method, path, body)
 }
-func (g *gcpEIPs) mutateAt(ctx context.Context, scope, method, path string, body any) error {
+func (g *gcpEIPs) submit(ctx context.Context, scope, method, path string, body any) (gcpOperation, error) {
+	var op gcpOperation
 	var buf bytes.Buffer
 	if body != nil {
 		if err := json.NewEncoder(&buf).Encode(body); err != nil {
-			return err
+			return op, err
 		}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, gcpComputeBase+scope+path, &buf)
 	if err != nil {
-		return err
+		return op, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := g.httpCli.Do(req)
 	if err != nil {
-		return err
+		return op, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("GCP %s %s returned %s", method, path, resp.Status)
+		return op, fmt.Errorf("GCP %s %s returned %s", method, path, resp.Status)
 	}
-	var op gcpOperation
 	if err = json.NewDecoder(resp.Body).Decode(&op); err != nil {
+		return op, err
+	}
+	return op, nil
+}
+
+func (g *gcpEIPs) mutateAt(ctx context.Context, scope, method, path string, body any) error {
+	op, err := g.submit(ctx, scope, method, path, body)
+	if err != nil {
 		return err
 	}
 	for i := 0; i < 30; i++ {
@@ -227,16 +236,68 @@ func (g *gcpEIPs) updateLabels(ctx context.Context, id string, tags Tags, keys [
 	return g.mutate(ctx, http.MethodPost, "/addresses/"+url.PathEscape(id)+"/setLabels", map[string]any{"labels": labels, "labelFingerprint": r.LabelFingerprint})
 }
 
-func (g *gcpEIPs) associate(ctx context.Context, b mc.EIPBinding, ip, instance string) error {
+func (g *gcpEIPs) associate(ctx context.Context, b mc.EIPBinding, ip, instance string) (associationCheck, error) {
 	if err := g.prepare(ctx, b, ip, instance); err != nil {
-		return err
+		return nil, err
 	}
 	target := g.target(instance)
-	return g.mutate(ctx, http.MethodPost, "/forwardingRules", map[string]any{
+	op, err := g.submit(ctx, g.base(), http.MethodPost, "/forwardingRules", map[string]any{
 		"name": g.rule(b.PublicIP), "IPAddress": b.PublicIP, "IPProtocol": gcpEIPProtocol, "allPorts": true,
 		"target": gcpComputeBase + target, "loadBalancingScheme": "EXTERNAL", "networkTier": "PREMIUM",
 		"description": strings.Join([]string{"cilium-multicloud", b.Cluster, b.OwnerTag, b.ENIID, ip}, " "),
 	})
+	if err != nil {
+		return nil, err
+	}
+	if op.Status == "DONE" {
+		if op.Error != nil {
+			return nil, fmt.Errorf("GCP association %s failed: %v", op.Name, op.Error.Errors)
+		}
+		return nil, nil
+	}
+	if op.Name == "" {
+		return nil, fmt.Errorf("missing GCP association operation name")
+	}
+	id := op.Name
+	return func(ctx context.Context) (bool, error) {
+		return g.associationDone(ctx, id)
+	}, nil
+}
+
+func (g *gcpEIPs) associationDone(ctx context.Context, id string) (bool, error) {
+	if id == "" || id == "." || id == ".." || strings.Contains(id, "/") {
+		return false, fmt.Errorf("invalid GCP association operation name")
+	}
+	var op gcpOperation
+	if err := g.doGet(ctx, g.base()+"/operations/"+url.PathEscape(id), &op); err != nil {
+		return false, err
+	}
+	if op.Name != id {
+		return false, fmt.Errorf("unconfirmed GCP operation %s", id)
+	}
+	switch op.Status {
+	case "DONE":
+		if op.Error != nil {
+			return true, fmt.Errorf("GCP association %s failed: %v", id, op.Error.Errors)
+		}
+		return true, nil
+	case "PENDING", "RUNNING":
+		return false, nil
+	default:
+		return false, fmt.Errorf("unknown state for GCP operation %s", id)
+	}
+}
+
+func (g *gcpEIPs) verifyDetached(ctx context.Context, b mc.EIPBinding, _, _ string) error {
+	var rule forwardingRule
+	err := g.doGet(ctx, g.base()+"/forwardingRules/"+g.rule(b.PublicIP), &rule)
+	if errors.Is(err, errGCPNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("forwarding rule for %s still exists", b.PublicIP)
 }
 
 func (g *gcpEIPs) disassociate(ctx context.Context, id string) error {

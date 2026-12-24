@@ -67,8 +67,35 @@ type EIPTagAPI interface {
 type eipAPI interface {
 	EIPTagAPI
 	list(context.Context, string) (map[string]address, error)
-	associate(context.Context, mc.EIPBinding, string, string) error
+	// Providers without pollable operations return a nil check.
+	associate(context.Context, mc.EIPBinding, string, string) (associationCheck, error)
 	disassociate(context.Context, string) error
+	// Cross-check a free address against its original attachment.
+	verifyDetached(context.Context, mc.EIPBinding, string, string) error
+}
+
+// associationCheck captures the provider's task handle, never the request
+// context. A terminal failure returns (true, err), a read error (false, err).
+// Completion permits a fresh inventory read, never publication of Bound.
+type associationCheck func(context.Context) (done bool, err error)
+
+// Some providers require additional resources around the association.
+type eipResources interface {
+	prepare(context.Context, mc.EIPBinding, string, string) error
+	cleanup(context.Context, mc.EIPBinding, map[string]address) error
+}
+
+// An abandoned Binding can represent a request that never reached the
+// provider or one that is still propagating. Require successive fresh cloud
+// reads spanning this interval before starting the normal release handshake.
+const bindingQuietPeriod = time.Minute
+
+type bindingKey struct {
+	podUID, ownerTag, eip, eni, ip string
+}
+
+func keyForBinding(b mc.EIPBinding, ip string) bindingKey {
+	return bindingKey{b.PodUID, b.OwnerTag, b.EIPID, b.ENIID, ip}
 }
 
 // EIPController is run serially by the elected operator. Only one writer
@@ -80,6 +107,10 @@ type EIPController struct {
 	pods               pods.PodInterface
 	sets               apps.StatefulSetInterface
 	nodes              nodes.CiliumNodeInterface
+	// Both caches are local to this leader. After restart the persisted
+	// Binding guard remains and abandoned bindings must requalify.
+	unboundSince map[bindingKey]time.Time
+	operations   map[bindingKey]associationCheck
 }
 
 func (a *AllocatorMultiCloud) NewEIPController(ctx context.Context, coreClient pods.CoreV1Interface, appsClient apps.AppsV1Interface, n nodes.CiliumNodeInterface) (*EIPController, error) {
@@ -119,7 +150,10 @@ func (a *AllocatorMultiCloud) NewEIPController(ctx context.Context, coreClient p
 	default:
 		return nil, fmt.Errorf("unexpected EIP client %T", client)
 	}
-	return &EIPController{cluster, ns, key, api, coreClient.Pods(ns), appsClient.StatefulSets(ns), n}, nil
+	return &EIPController{
+		cluster: cluster, namespace: ns, key: key, api: api,
+		pods: coreClient.Pods(ns), sets: appsClient.StatefulSets(ns), nodes: n,
+	}, nil
 }
 
 func wanted(p *core.Pod) bool {
@@ -148,6 +182,8 @@ func usable(n *v2.CiliumNode, ip, eni, owner string) bool {
 type inventory struct {
 	addresses     map[string]address
 	taken, owners map[string]bool
+	started       time.Time
+	previous      map[bindingKey]time.Time
 }
 
 // Never silently substitute a new EIP for a busy or ambiguous existing owner.
@@ -204,6 +240,32 @@ func (c *EIPController) reserve(ctx context.Context, n *v2.CiliumNode, p *core.P
 	return nil
 }
 
+// Each reconcile rebuilds unboundSince from scratch. A failed read, busy
+// address, changed lease, renewed request or leader restart resets the wait.
+// Use the start of the cloud read, not the end of a possibly slow reconcile.
+func (c *EIPController) recoverBinding(ctx context.Context, n *v2.CiliumNode, ip string, b mc.EIPBinding, s inventory) error {
+	key := keyForBinding(b, ip)
+	since, seen := s.previous[key]
+	if !seen || s.started.Sub(since) < bindingQuietPeriod {
+		if !seen {
+			since = time.Now()
+		}
+		if c.unboundSince == nil {
+			c.unboundSince = make(map[bindingKey]time.Time)
+		}
+		c.unboundSince[key] = since
+		return nil
+	}
+	if err := c.api.verifyDetached(ctx, b, ip, n.InstanceID()); err != nil {
+		return fmt.Errorf("confirming detachment of %s: %w", b.EIPID, err)
+	}
+	// Persist the transition before acting. A late matching association
+	// will be detached on the next pass; GCP still needs its NAT cleanup.
+	b.Phase = releasing
+	n.Status.MultiCloud.EIPs[ip] = b
+	return nil
+}
+
 // All transitions preceding a cloud mutation must survive a status write
 // and be read back in a subsequent pass. Never publish on API acceptance.
 func (c *EIPController) advance(ctx context.Context, n *v2.CiliumNode, ip string, b mc.EIPBinding, p *core.Pod, s inventory) (bool, error) {
@@ -212,27 +274,51 @@ func (c *EIPController) advance(ctx context.Context, n *v2.CiliumNode, ip string
 	if a.id == "" || a.id != b.EIPID || b.OwnerTag == "" || b.ENIID == "" || a.public != b.PublicIP || a.pool != b.Pool || a.owner != "" && a.owner != b.OwnerTag {
 		return false, fmt.Errorf("EIP %s missing or ownership changed", b.EIPID)
 	}
+	// A stale free snapshot must neither trigger another request nor count
+	// towards recovery while a known operation could still attach this IP.
+	key := keyForBinding(b, ip)
+	if check := c.operations[key]; check != nil {
+		if a.matches(b, ip) {
+			delete(c.operations, key)
+		} else if a.free() {
+			done, err := check(ctx)
+			if done {
+				delete(c.operations, key)
+			}
+			// Even after completion, wait for a newer address snapshot.
+			return false, err
+		}
+	}
 	if wanted(p) && p.Status.PodIP == "" {
 		return false, nil
 	}
 	active := wanted(p) && p.Spec.NodeName == n.Name && p.Status.PodIP == ip && ownerTag(p) == b.OwnerTag && p.Annotations[prefix+"eip-pool"] == b.Pool
 	if !active || b.Phase == releasing {
 		if a.free() {
+			if (b.Phase == binding || b.Phase == releasing) && a.owner == "" {
+				return false, fmt.Errorf("EIP %s lost owner tag during %s", b.EIPID, b.Phase)
+			}
 			if b.Phase == binding {
-				return false, fmt.Errorf("unconfirmed association of %s, retaining IP guard", a.id)
+				return false, c.recoverBinding(ctx, n, ip, b, s)
+			}
+			if b.Phase == releasing {
+				// A late association may be visible on the attachment before
+				// the address inventory catches up. Keep the guard until both
+				// agree, including after a leader change during release.
+				if err := c.api.verifyDetached(ctx, b, ip, n.InstanceID()); err != nil {
+					return false, fmt.Errorf("confirming release of %s: %w", a.id, err)
+				}
 			}
 			if b.Phase == claiming && a.owner == "" {
 				// Finish a possibly in-flight claim before dropping its reservation.
 				return false, c.api.SetEIPTags(ctx, a.id, Tags{"owner": b.OwnerTag})
 			}
-			if c.key.CloudProvider == metadata.CloudProviderGCP {
-				if a.owner == b.OwnerTag {
-					if g, ok := c.api.(*gcpEIPs); ok {
-						if err := g.cleanup(ctx, b, s.addresses); err != nil {
-							return false, err
-						}
-					}
+			if resources, ok := c.api.(eipResources); ok && a.owner == b.OwnerTag {
+				if err := resources.cleanup(ctx, b, s.addresses); err != nil {
+					return false, err
 				}
+			}
+			if c.key.CloudProvider == metadata.CloudProviderGCP {
 				if b.NATPeers != "" {
 					b.Phase, b.NATPeers, b.Acknowledged, b.NATUpdatedAt = releasing, "", false, 0
 					holds[ip] = b
@@ -285,8 +371,8 @@ func (c *EIPController) advance(ctx context.Context, n *v2.CiliumNode, ip string
 		}
 	}
 	if a.matches(b, ip) {
-		if g, ok := c.api.(*gcpEIPs); ok {
-			if err := g.prepare(ctx, b, ip, n.InstanceID()); err != nil {
+		if resources, ok := c.api.(eipResources); ok {
+			if err := resources.prepare(ctx, b, ip, n.InstanceID()); err != nil {
 				return false, err
 			}
 		}
@@ -310,12 +396,22 @@ func (c *EIPController) advance(ctx context.Context, n *v2.CiliumNode, ip string
 			return false, fmt.Errorf("EIP %s lost owner tag", a.id)
 		}
 	} else if b.Phase == binding {
-		return false, c.api.associate(ctx, b, ip, n.InstanceID())
+		check, err := c.api.associate(ctx, b, ip, n.InstanceID())
+		if err != nil {
+			return false, err
+		}
+		if check != nil {
+			if c.operations == nil {
+				c.operations = make(map[bindingKey]associationCheck)
+			}
+			c.operations[key] = check
+		}
+		return false, nil
 	} else {
 		// Provision prerequisites before marking a possible in-flight
 		// association. A failed preflight must not strand the IP guard.
-		if g, ok := c.api.(*gcpEIPs); ok {
-			if err := g.prepare(ctx, b, ip, n.InstanceID()); err != nil {
+		if resources, ok := c.api.(eipResources); ok {
+			if err := resources.prepare(ctx, b, ip, n.InstanceID()); err != nil {
 				return false, err
 			}
 		}
@@ -342,6 +438,8 @@ func (c *EIPController) publish(ctx context.Context, p *core.Pod, phase string, 
 }
 
 func (c *EIPController) Reconcile(ctx context.Context) error {
+	previous := c.unboundSince
+	c.unboundSince = nil
 	pl, err := c.pods.List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return err
@@ -373,8 +471,13 @@ func (c *EIPController) Reconcile(ctx context.Context) error {
 			s.taken[b.EIPID], s.owners[b.OwnerTag] = true, true
 		}
 	}
+	// A node or reservation can disappear outside advance.
+	maps.DeleteFunc(c.operations, func(key bindingKey, _ associationCheck) bool {
+		return !s.taken[key.eip]
+	})
 	var errs []error
 	if len(requests)+len(s.taken) > 0 {
+		s.previous, s.started = previous, time.Now()
 		s.addresses, err = c.api.list(ctx, c.cluster)
 		if err != nil {
 			errs = append(errs, err)

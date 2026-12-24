@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 
 	"github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common"
 	tchttp "github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common/http"
@@ -134,23 +135,74 @@ func (c *tencentEIPs) modifyTags(ctx context.Context, id, action string, values 
 	return c.tags.Send(req, tchttp.NewCommonResponse())
 }
 
-func (c *tencentEIPs) associate(ctx context.Context, b mc.EIPBinding, ip, instance string) error {
-	vm, err := c.GetInstance(ctx, instance)
+func (c *tencentEIPs) verifyDetached(ctx context.Context, b mc.EIPBinding, ip, instance string) error {
+	// IPAM already selected the Pod's ENI. Validate that exact attachment
+	// without applying the name filter used to discover allocatable ENIs.
+	if b.ENIID == "" || instance == "" || ip == "" || b.EIPID == "" {
+		return fmt.Errorf("incomplete Tencent EIP binding")
+	}
+	ifaces, err := c.describeNetworkInterfaces(ctx, []string{b.ENIID})
 	if err != nil {
 		return err
 	}
-	eni, _ := vm.Interfaces[b.ENIID].Resource.(*ENI)
-	if eni != nil {
-		for _, p := range eni.PrivateIPAddresses {
-			if p.PrivateIpAddress == ip && !p.Primary && p.AddressID == "" && p.PublicIP == "" {
-				req := vpc.NewAssociateAddressRequest()
-				req.AddressId, req.NetworkInterfaceId, req.PrivateIpAddress = &b.EIPID, &b.ENIID, &ip
-				_, err = c.vpcClient.AssociateAddressWithContext(ctx, req)
-				return err
-			}
+	if len(ifaces) != 1 || ifaces[0] == nil || stringValue(ifaces[0].NetworkInterfaceId) != b.ENIID ||
+		ifaces[0].Attachment == nil || stringValue(ifaces[0].Attachment.InstanceId) != instance {
+		return fmt.Errorf("cannot verify attachment of %s to %s", b.ENIID, instance)
+	}
+	for _, p := range parseTencentENI(ifaces[0]).PrivateIPAddresses {
+		if p.PrivateIpAddress == ip && !p.Primary && p.AddressID == "" && p.PublicIP == "" {
+			return nil
 		}
 	}
 	return fmt.Errorf("secondary IP %s unavailable on %s", ip, b.ENIID)
+}
+
+func (c *tencentEIPs) associate(ctx context.Context, b mc.EIPBinding, ip, instance string) (associationCheck, error) {
+	if err := c.verifyDetached(ctx, b, ip, instance); err != nil {
+		return nil, err
+	}
+	req := vpc.NewAssociateAddressRequest()
+	req.AddressId, req.NetworkInterfaceId, req.PrivateIpAddress = &b.EIPID, &b.ENIID, &ip
+	resp, err := c.vpcClient.AssociateAddressWithContext(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil || resp.Response == nil {
+		return nil, fmt.Errorf("incomplete AssociateAddress response")
+	}
+	id := stringValue(resp.Response.TaskId)
+	if id == "" {
+		return nil, nil
+	}
+	return func(ctx context.Context) (bool, error) {
+		return c.associationDone(ctx, id)
+	}, nil
+}
+
+func (c *tencentEIPs) associationDone(ctx context.Context, id string) (bool, error) {
+	task, err := strconv.ParseUint(id, 10, 64)
+	if err != nil {
+		return false, fmt.Errorf("invalid Tencent association task: %w", err)
+	}
+	req := vpc.NewDescribeTaskResultRequest()
+	req.TaskId = &task
+	resp, err := c.vpcClient.DescribeTaskResultWithContext(ctx, req)
+	if err != nil {
+		return false, err
+	}
+	if resp == nil || resp.Response == nil || resp.Response.TaskId == nil || *resp.Response.TaskId != task {
+		return false, fmt.Errorf("unconfirmed Tencent task %s", id)
+	}
+	switch stringValue(resp.Response.Result) {
+	case "SUCCESS":
+		return true, nil
+	case "FAILED":
+		return true, fmt.Errorf("Tencent association task %s failed", id)
+	case "RUNNING":
+		return false, nil
+	default:
+		return false, fmt.Errorf("unknown state for Tencent task %s", id)
+	}
 }
 
 func (c *tencentEIPs) disassociate(ctx context.Context, id string) error {

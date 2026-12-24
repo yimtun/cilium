@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -85,8 +86,8 @@ func (g *gcpEIPs) list(ctx context.Context, cluster string) (map[string]address,
 			return nil, err
 		}
 		for _, r := range page.Items {
-			l := r.Labels
-			if l["managed-by"] != "cilium-multicloud" || l["cluster"] != cluster || l["pool"] == "" {
+			l := Tags(r.Labels)
+			if !l.managedBy(cluster) {
 				continue
 			}
 			ip, err := netip.ParseAddr(r.Address)
@@ -168,13 +169,62 @@ func (g *gcpEIPs) mutateAt(ctx context.Context, scope, method, path string, body
 	return fmt.Errorf("GCP operation %s still pending", op.Name)
 }
 
-func (g *gcpEIPs) claim(ctx context.Context, id, owner string) error {
-	r := g.resources[id]
-	if r.LabelFingerprint == "" || r.Labels["owner"] != "" {
+func (g *gcpEIPs) getAddress(ctx context.Context, id string) (regionalAddress, error) {
+	var r regionalAddress
+	err := g.doGet(ctx, g.base()+"/addresses/"+url.PathEscape(id), &r)
+	if err == nil && (id == "" || r.Name != id) {
+		err = fmt.Errorf("expected GCP address %q, got %q", id, r.Name)
+	}
+	return r, err
+}
+
+func (g *gcpEIPs) GetEIPTags(ctx context.Context, id string) (Tags, error) {
+	r, err := g.getAddress(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if r.Labels == nil {
+		return Tags{}, nil
+	}
+	return r.Labels, nil
+}
+
+func (g *gcpEIPs) SetEIPTags(ctx context.Context, id string, tags Tags) error {
+	return g.updateLabels(ctx, id, tags, nil)
+}
+
+func (g *gcpEIPs) DeleteEIPTags(ctx context.Context, id string, keys []string) error {
+	return g.updateLabels(ctx, id, nil, keys)
+}
+
+func (g *gcpEIPs) updateLabels(ctx context.Context, id string, tags Tags, keys []string) error {
+	if len(tags)+len(keys) == 0 {
+		return nil
+	}
+	// Claim against the exact inventory snapshot used to select this EIP.
+	// A concurrent label change must invalidate the claim.
+	r, listed := g.resources[id]
+	_, claiming := tags["owner"]
+	if !claiming || !listed {
+		var err error
+		r, err = g.getAddress(ctx, id)
+		if err != nil {
+			return err
+		}
+	}
+	if r.LabelFingerprint == "" || (claiming && r.Labels["owner"] != "" && r.Labels["owner"] != tags["owner"]) {
 		return fmt.Errorf("cannot label address %s", id)
 	}
-	r.Labels["owner"] = owner
-	return g.mutate(ctx, http.MethodPost, "/addresses/"+id+"/setLabels", map[string]any{"labels": r.Labels, "labelFingerprint": r.LabelFingerprint})
+	labels := Tags{}
+	maps.Copy(labels, r.Labels)
+	maps.Copy(labels, tags)
+	for _, key := range keys {
+		delete(labels, key)
+	}
+	if maps.Equal(labels, r.Labels) {
+		return nil
+	}
+	return g.mutate(ctx, http.MethodPost, "/addresses/"+url.PathEscape(id)+"/setLabels", map[string]any{"labels": labels, "labelFingerprint": r.LabelFingerprint})
 }
 
 func (g *gcpEIPs) associate(ctx context.Context, b mc.EIPBinding, ip, instance string) error {

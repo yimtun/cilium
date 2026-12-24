@@ -49,9 +49,24 @@ func (a address) matches(b mc.EIPBinding, ip string) bool {
 	return a.state == "BIND" && a.eni == b.ENIID && a.private == ip && a.owner == b.OwnerTag
 }
 
+// Tags is the provider-independent representation of EIP metadata.
+type Tags map[string]string
+
+func (tags Tags) managedBy(cluster string) bool {
+	return tags["managed-by"] == "cilium-multicloud" && tags["cluster"] == cluster && tags["pool"] != ""
+}
+
+// EIPTagAPI is implemented by EIP adapters only. Set merges keys, Delete
+// removes only the named keys. Empty updates are no-ops.
+type EIPTagAPI interface {
+	GetEIPTags(ctx context.Context, id string) (Tags, error)
+	SetEIPTags(ctx context.Context, id string, tags Tags) error
+	DeleteEIPTags(ctx context.Context, id string, keys []string) error
+}
+
 type eipAPI interface {
+	EIPTagAPI
 	list(context.Context, string) (map[string]address, error)
-	claim(context.Context, string, string) error
 	associate(context.Context, mc.EIPBinding, string, string) error
 	disassociate(context.Context, string) error
 }
@@ -108,7 +123,7 @@ func (a *AllocatorMultiCloud) NewEIPController(ctx context.Context, coreClient p
 }
 
 func wanted(p *core.Pod) bool {
-	return p != nil && p.DeletionTimestamp == nil && !p.Spec.HostNetwork && p.Status.Phase != core.PodFailed && p.Status.Phase != core.PodSucceeded && p.Annotations[prefix+"static-eip"] == "true"
+	return p != nil && p.DeletionTimestamp == nil && !p.Spec.HostNetwork && p.Status.Phase != core.PodFailed && p.Status.Phase != core.PodSucceeded && p.Annotations[prefix+"static-eip"] == "true" && ownerTag(p) != ""
 }
 
 func ownerTag(p *core.Pod) string {
@@ -208,7 +223,7 @@ func (c *EIPController) advance(ctx context.Context, n *v2.CiliumNode, ip string
 			}
 			if b.Phase == claiming && a.owner == "" {
 				// Finish a possibly in-flight claim before dropping its reservation.
-				return false, c.api.claim(ctx, a.id, b.OwnerTag)
+				return false, c.api.SetEIPTags(ctx, a.id, Tags{"owner": b.OwnerTag})
 			}
 			if c.key.CloudProvider == metadata.CloudProviderGCP {
 				if a.owner == b.OwnerTag {
@@ -243,7 +258,7 @@ func (c *EIPController) advance(ctx context.Context, n *v2.CiliumNode, ip string
 		holds[ip] = b
 		return false, nil
 	}
-	if !b.Acknowledged && b.NATUpdatedAt != 0 {
+	if c.key.CloudProvider == metadata.CloudProviderGCP && !b.Acknowledged && b.NATUpdatedAt != 0 {
 		return false, fmt.Errorf("GCP NAT failed on %s for %s", n.Name, ip)
 	}
 	if !b.Acknowledged || b.Owner != p.Namespace+"/"+p.Name || !usable(n, ip, b.ENIID, b.Owner) {
@@ -290,7 +305,7 @@ func (c *EIPController) advance(ctx context.Context, n *v2.CiliumNode, ip string
 		case reserved:
 			b.Phase = claiming
 		case claiming:
-			return false, c.api.claim(ctx, a.id, b.OwnerTag)
+			return false, c.api.SetEIPTags(ctx, a.id, Tags{"owner": b.OwnerTag})
 		default:
 			return false, fmt.Errorf("EIP %s lost owner tag", a.id)
 		}

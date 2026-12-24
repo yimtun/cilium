@@ -410,15 +410,12 @@ func (n *nodeStore) updateLocalNodeResource(node *ciliumv2.CiliumNode) {
 	releaseUpstreamSyncNeeded := false
 	if n.conf.IPAMMode() == ipamOption.IPAMMultiCloud {
 		n.updateEIPNAT(node)
-		for _, binding := range node.Status.MultiCloud.EIPs {
-			if !binding.Acknowledged && binding.NATUpdatedAt == 0 {
-				// The normal initial refresh handles reservations restored at startup.
-				select {
-				case <-n.restoreFinished:
-					n.refreshTrigger.TriggerWithReason("acknowledge EIP reservation")
-				default:
-				}
-				break
+		if needsEIPReservationAck(node) {
+			// The normal initial refresh handles reservations restored at startup.
+			select {
+			case <-n.restoreFinished:
+				n.refreshTrigger.TriggerWithReason("acknowledge EIP reservation")
+			default:
 			}
 		}
 	}
@@ -526,6 +523,18 @@ func (n *nodeStore) setOwnNodeWithoutPoolUpdate(node *ciliumv2.CiliumNode) {
 	}
 
 	n.ownNode = node
+}
+
+func needsEIPReservationAck(node *ciliumv2.CiliumNode) bool {
+	// Only GCP reports failed NAT attempts through the reservation. Its
+	// manager triggers a refresh when a retry completes.
+	gcp := node.Spec.MultiCloud.CloudProvider == multicloudMetadata.CloudProviderGCP
+	for _, binding := range node.Status.MultiCloud.EIPs {
+		if !binding.Acknowledged && (!gcp || binding.NATUpdatedAt == 0) {
+			return true
+		}
+	}
+	return false
 }
 
 // refreshNodeTrigger is called to refresh the custom resource after taking the

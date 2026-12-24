@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/cilium/cilium/pkg/ipam"
 	ipamTypes "github.com/cilium/cilium/pkg/ipam/types"
@@ -52,6 +53,10 @@ func clientKeyFor(obj *v2.CiliumNode) (ClientKey, bool) {
 	}
 	spec := obj.Spec.MultiCloud
 	key := ClientKey{CloudProvider: spec.CloudProvider, Region: spec.Region}
+	// Azure IMDS can return mixed-case locations while EIP regions are lowercase.
+	if key.CloudProvider == metadata.CloudProviderAzure {
+		key.Region = strings.ToLower(key.Region)
+	}
 	return key, key.CloudProvider != "" && key.CloudProvider != metadata.CloudProviderUnknown &&
 		(key.Region != "" || key.CloudProvider == metadata.CloudProviderOpenStack)
 }

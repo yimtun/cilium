@@ -156,8 +156,9 @@ func (c *alibabaEIPs) verifyDetached(ctx context.Context, b mc.EIPBinding, ip, i
 		return fmt.Errorf("expected one Alibaba ENI for %s", b.ENIID)
 	}
 	nic := resp.NetworkInterfaceSets.NetworkInterfaceSet[0]
-	if nic.NetworkInterfaceId != b.ENIID || nic.InstanceId != instance || nic.Type != "Secondary" || nic.Status != "InUse" || nic.PrivateIpAddress == ip {
-		return fmt.Errorf("cannot verify secondary ENI %s on %s for %s", b.ENIID, instance, ip)
+	if nic.NetworkInterfaceId != b.ENIID || nic.InstanceId != instance || nic.Status != "InUse" ||
+		(nic.Type != "Primary" && nic.Type != "Secondary") || nic.PrivateIpAddress == "" || nic.PrivateIpAddress == ip {
+		return fmt.Errorf("cannot verify ENI %s on %s for %s", b.ENIID, instance, ip)
 	}
 	for _, p := range nic.PrivateIpSets.PrivateIpSet {
 		if p.PrivateIpAddress == ip && !p.Primary && p.AssociatedPublicIp.AllocationId == "" && p.AssociatedPublicIp.PublicIpAddress == "" {

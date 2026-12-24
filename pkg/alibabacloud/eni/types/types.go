@@ -159,6 +159,9 @@ type ENIStatus struct {
 
 // PrivateIPSet is a nested struct in ecs response
 type PrivateIPSet struct {
+	// Cloud-only association data for multicloud IPAM, not part of the CiliumNode API.
+	AllocationID     string `json:"-"`
+	PublicIP         string `json:"-"`
 	PrivateIpAddress string `json:"private-ip-address,omitempty"`
 	Primary          bool   `json:"primary,omitempty" `
 }

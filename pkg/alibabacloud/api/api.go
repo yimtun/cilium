@@ -317,6 +317,8 @@ func (c *Client) CreateNetworkInterface(ctx context.Context, secondaryPrivateIPC
 	var privateIPSets []eniTypes.PrivateIPSet
 	for _, p := range resp.PrivateIpSets.PrivateIpSet {
 		privateIPSets = append(privateIPSets, eniTypes.PrivateIPSet{
+			AllocationID:     p.AssociatedPublicIp.AllocationId,
+			PublicIP:         p.AssociatedPublicIp.PublicIpAddress,
 			Primary:          p.Primary,
 			PrivateIpAddress: p.PrivateIpAddress,
 		})
@@ -628,6 +630,8 @@ func parseENI(iface *ecs.NetworkInterfaceSet, vpcs ipamTypes.VirtualNetworkMap, 
 	var privateIPSets []eniTypes.PrivateIPSet
 	for _, p := range iface.PrivateIpSets.PrivateIpSet {
 		privateIPSets = append(privateIPSets, eniTypes.PrivateIPSet{
+			AllocationID:     p.AssociatedPublicIp.AllocationId,
+			PublicIP:         p.AssociatedPublicIp.PublicIpAddress,
 			Primary:          p.Primary,
 			PrivateIpAddress: p.PrivateIpAddress,
 		})

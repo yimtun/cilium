@@ -137,6 +137,12 @@ func (in *PrivateIPSet) DeepEqual(other *PrivateIPSet) bool {
 		return false
 	}
 
+	if in.AllocationID != other.AllocationID {
+		return false
+	}
+	if in.PublicIP != other.PublicIP {
+		return false
+	}
 	if in.PrivateIpAddress != other.PrivateIpAddress {
 		return false
 	}

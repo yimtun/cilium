@@ -129,7 +129,7 @@ func (a *AllocatorMultiCloud) NewEIPController(ctx context.Context, coreClient p
 		if _, err := strconv.ParseUint(uin, 10, 64); err != nil {
 			return nil, fmt.Errorf("set TENCENTCLOUD_UIN to the numeric account UIN")
 		}
-	case metadata.CloudProviderGCP:
+	case metadata.CloudProviderGCP, metadata.CloudProviderAliyun:
 	default:
 		return nil, fmt.Errorf("unsupported EIP provider %s", provider)
 	}
@@ -142,6 +142,8 @@ func (a *AllocatorMultiCloud) NewEIPController(ctx context.Context, coreClient p
 	switch v := client.(type) {
 	case *tencentClient:
 		api = newTencentEIPs(v, region, uin)
+	case *alibabaClient:
+		api = &alibabaEIPs{alibabaClient: v}
 	case *gcpClient:
 		if !strings.HasPrefix(v.zone, region+"-") {
 			return nil, fmt.Errorf("GCP_ZONE outside EIP region")

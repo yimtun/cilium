@@ -20,6 +20,7 @@ import (
 type alibabaClient struct {
 	client    *alibabaAPI.Client
 	ecsClient *ecs.Client
+	vpcClient *vpc.Client
 }
 
 type alibabaNoopMetrics struct{}
@@ -44,6 +45,7 @@ func newAlibabaClient(key ClientKey) (CloudAPI, error) {
 	return &alibabaClient{
 		client:    alibabaAPI.NewClient(vpcClient, ecsClient, alibabaNoopMetrics{}, 4.0, 20, nil),
 		ecsClient: ecsClient,
+		vpcClient: vpcClient,
 	}, nil
 }
 
@@ -152,6 +154,7 @@ func convertAlibabaENI(src *eniTypes.ENI) *ENI {
 		ips = append(ips, PrivateIP{
 			PrivateIpAddress: p.PrivateIpAddress,
 			Primary:          p.Primary,
+			AddressID:        p.AllocationID, PublicIP: p.PublicIP,
 		})
 	}
 	number, _ := strconv.Atoi(src.Tags["cilium-eni-index"])

@@ -16,15 +16,18 @@ import (
 	"k8s.io/apimachinery/pkg/util/rand"
 
 	ipamTypes "github.com/cilium/cilium/pkg/ipam/types"
+	"github.com/cilium/cilium/pkg/lock"
 )
 
 // azureClient implements CloudAPI for Azure.
-// Pod IPs are secondary IP configurations added to the pre-created pod NIC (nic1/eth1).
-// Dynamic NIC attachment is not supported on Azure — NICs must be pre-created in Terraform.
+// Pod IPs use secondary IPv4 configurations on pre-created NICs.
+// IPAM and EIP changes share a read-modify-write lock per NIC.
 type azureClient struct {
 	subscriptionID string
 	resourceGroup  string
 	interfaces     *armnetwork.InterfacesClient
+	publicIPs      *armnetwork.PublicIPAddressesClient
+	nicLocks       lock.Map[string, *lock.Mutex]
 }
 
 // azureCredentials matches the JSON format of AZURE_CREDENTIALS_JSON.
@@ -64,7 +67,12 @@ func newAzureClient(_ ClientKey) (CloudAPI, error) {
 		return nil, fmt.Errorf("azure: create interfaces client: %w", err)
 	}
 
+	publicIPs, err := armnetwork.NewPublicIPAddressesClient(creds.SubscriptionID, cred, nil)
+	if err != nil {
+		return nil, fmt.Errorf("azure: create public IP client: %w", err)
+	}
 	return &azureClient{
+		publicIPs:      publicIPs,
 		subscriptionID: creds.SubscriptionID,
 		resourceGroup:  rg,
 		interfaces:     ifaceClient,
@@ -147,10 +155,17 @@ func (c *azureClient) WaitENIAvailable(_ context.Context, _ string) error       
 func (c *azureClient) AttachNetworkInterface(_ context.Context, _, _ string) error { return nil }
 func (c *azureClient) WaitENIAttached(_ context.Context, _ string) error           { return nil }
 
+func (c *azureClient) lockNIC(name string) func() {
+	mu, _ := c.nicLocks.LoadOrStore(strings.ToLower(name), &lock.Mutex{})
+	mu.Lock()
+	return mu.Unlock
+}
+
 // AssignPrivateIpAddresses adds `count` secondary IP configurations to the pod NIC.
 // Azure dynamically assigns IPs from the subnet; we re-fetch after update to get actual IPs.
 func (c *azureClient) AssignPrivateIpAddresses(ctx context.Context, eid string, count int) ([]string, error) {
 	nicName := eid
+	defer c.lockNIC(nicName)()
 
 	iface, err := c.interfaces.Get(ctx, c.resourceGroup, nicName, nil)
 	if err != nil {
@@ -159,6 +174,9 @@ func (c *azureClient) AssignPrivateIpAddresses(ctx context.Context, eid string, 
 
 	// Record existing IPs so we can identify newly assigned ones after update.
 	before := azureIPSet(iface.Interface)
+	if iface.Properties == nil || len(iface.Properties.IPConfigurations) == 0 || iface.Properties.IPConfigurations[0] == nil || iface.Properties.IPConfigurations[0].Properties == nil || iface.Properties.IPConfigurations[0].Properties.Subnet == nil {
+		return nil, fmt.Errorf("azure: missing subnet on %s", nicName)
+	}
 
 	// Append new secondary IP configurations with dynamic allocation.
 	newConfigs := make([]*armnetwork.InterfaceIPConfiguration, count)
@@ -200,12 +218,16 @@ func (c *azureClient) AssignPrivateIpAddresses(ctx context.Context, eid string, 
 // UnassignPrivateIpAddresses removes specific secondary IP configurations from the pod NIC.
 func (c *azureClient) UnassignPrivateIpAddresses(ctx context.Context, eid string, ips []string) error {
 	nicName := eid
+	defer c.lockNIC(nicName)()
 
 	iface, err := c.interfaces.Get(ctx, c.resourceGroup, nicName, nil)
 	if err != nil {
 		return fmt.Errorf("azure: get NIC %s: %w", nicName, err)
 	}
 
+	if iface.Properties == nil {
+		return fmt.Errorf("azure: missing properties for %s", nicName)
+	}
 	removeSet := make(map[string]bool, len(ips))
 	for _, ip := range ips {
 		removeSet[ip] = true
@@ -213,7 +235,13 @@ func (c *azureClient) UnassignPrivateIpAddresses(ctx context.Context, eid string
 
 	kept := make([]*armnetwork.InterfaceIPConfiguration, 0, len(iface.Properties.IPConfigurations))
 	for _, cfg := range iface.Properties.IPConfigurations {
-		if cfg.Properties != nil && cfg.Properties.PrivateIPAddress != nil && removeSet[*cfg.Properties.PrivateIPAddress] {
+		if cfg == nil || cfg.Properties == nil {
+			return fmt.Errorf("azure: incomplete configuration on %s", nicName)
+		}
+		if cfg.Properties.PrivateIPAddress != nil && removeSet[*cfg.Properties.PrivateIPAddress] {
+			if cfg.Properties.Primary == nil || *cfg.Properties.Primary || cfg.Properties.PublicIPAddress != nil {
+				return fmt.Errorf("azure: refusing to release primary or publicly associated IP %s", *cfg.Properties.PrivateIPAddress)
+			}
 			continue
 		}
 		kept = append(kept, cfg)
@@ -233,7 +261,7 @@ func (c *azureClient) UnassignPrivateIpAddresses(ctx context.Context, eid string
 // ── internal helpers ──────────────────────────────────────────────────────────
 
 // azureBuildENI converts an Azure NIC into the internal ENI type.
-// Primary IP (eth1's own IP) is marked as Primary=true; secondary IPs are pod IPs.
+// Preserve public associations so managesIP can check the reservation.
 func azureBuildENI(iface *armnetwork.Interface) *ENI {
 	if iface == nil || iface.Name == nil {
 		return nil
@@ -244,14 +272,21 @@ func azureBuildENI(iface *armnetwork.Interface) *ENI {
 	}
 	eni.Primary = iface.Properties.Primary != nil && *iface.Properties.Primary
 	for _, cfg := range iface.Properties.IPConfigurations {
-		if cfg.Properties == nil || cfg.Properties.PrivateIPAddress == nil || (eni.Primary && (cfg.Properties.Primary == nil || cfg.Properties.PublicIPAddress != nil)) {
+		if cfg == nil || cfg.Properties == nil || cfg.Properties.PrivateIPAddress == nil || cfg.Properties.Primary == nil {
 			continue
 		}
-		primary := cfg.Properties.Primary != nil && *cfg.Properties.Primary
-		eni.PrivateIPAddresses = append(eni.PrivateIPAddresses, PrivateIP{
-			PrivateIpAddress: *cfg.Properties.PrivateIPAddress,
-			Primary:          primary,
-		})
+		props := cfg.Properties
+		ip := PrivateIP{PrivateIpAddress: *props.PrivateIPAddress, Primary: *props.Primary}
+		if pip := props.PublicIPAddress; pip != nil {
+			if pip.ID == nil || *pip.ID == "" {
+				continue
+			}
+			ip.AddressID = strings.ToLower(*pip.ID)
+			if pip.Properties != nil && pip.Properties.IPAddress != nil {
+				ip.PublicIP = *pip.Properties.IPAddress
+			}
+		}
+		eni.PrivateIPAddresses = append(eni.PrivateIPAddresses, ip)
 	}
 	return eni
 }
@@ -263,7 +298,7 @@ func azureIPSet(iface armnetwork.Interface) map[string]bool {
 		return set
 	}
 	for _, cfg := range iface.Properties.IPConfigurations {
-		if cfg.Properties == nil || cfg.Properties.PrivateIPAddress == nil {
+		if cfg == nil || cfg.Properties == nil || cfg.Properties.PrivateIPAddress == nil {
 			continue
 		}
 		if cfg.Properties.Primary != nil && *cfg.Properties.Primary {

@@ -129,7 +129,7 @@ func (a *AllocatorMultiCloud) NewEIPController(ctx context.Context, coreClient p
 		if _, err := strconv.ParseUint(uin, 10, 64); err != nil {
 			return nil, fmt.Errorf("set TENCENTCLOUD_UIN to the numeric account UIN")
 		}
-	case metadata.CloudProviderGCP, metadata.CloudProviderAliyun, metadata.CloudProviderAWS:
+	case metadata.CloudProviderGCP, metadata.CloudProviderAliyun, metadata.CloudProviderAWS, metadata.CloudProviderAzure:
 	default:
 		return nil, fmt.Errorf("unsupported EIP provider %s", provider)
 	}
@@ -140,6 +140,8 @@ func (a *AllocatorMultiCloud) NewEIPController(ctx context.Context, coreClient p
 	}
 	var api eipAPI
 	switch v := client.(type) {
+	case *azureClient:
+		api = &azureEIPs{azureClient: v, cluster: cluster, region: region}
 	case *awsClient:
 		api = &awsEIPs{ec2: v.rawEC2}
 	case *tencentClient:

@@ -547,6 +547,15 @@ func parseENI(iface *ec2_types.NetworkInterface, vpcs ipamTypes.VirtualNetworkMa
 	return
 }
 
+// ListNetworkInterfaces returns the raw EC2 inventory for callers that need
+// per-private-IP associations. An empty instanceID selects the whole region.
+func (c *Client) ListNetworkInterfaces(ctx context.Context, instanceID string) ([]ec2_types.NetworkInterface, error) {
+	if instanceID != "" {
+		return c.describeNetworkInterfacesByInstance(ctx, instanceID)
+	}
+	return c.describeNetworkInterfaces(ctx, nil)
+}
+
 // GetInstance returns the instance including its ENIs by the given instanceID
 func (c *Client) GetInstance(ctx context.Context, vpcs ipamTypes.VirtualNetworkMap, subnets ipamTypes.SubnetMap, instanceID string) (*ipamTypes.Instance, error) {
 	instance := ipamTypes.Instance{}

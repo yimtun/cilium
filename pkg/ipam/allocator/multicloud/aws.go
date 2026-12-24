@@ -9,12 +9,14 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	ec2sdk "github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2Types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 
 	ec2shim "github.com/cilium/cilium/pkg/aws/ec2"
 	awsTypes "github.com/cilium/cilium/pkg/aws/eni/types"
+	ipPkg "github.com/cilium/cilium/pkg/ip"
 	ipamTypes "github.com/cilium/cilium/pkg/ipam/types"
 )
 
@@ -47,35 +49,79 @@ func newAWSClient(ctx context.Context, key ClientKey) (CloudAPI, error) {
 	return &awsClient{client: shimClient, rawEC2: rawEC2}, nil
 }
 
+// The generic ENI address list loses per-IP public associations. Read them
+// from the same EC2 snapshot so IPAM can exclude unrelated public addresses.
+func (c *awsClient) forEachENI(ctx context.Context, instanceID string, visit func(string, *ENI)) error {
+	nics, err := c.client.ListNetworkInterfaces(ctx, instanceID)
+	if err != nil {
+		return err
+	}
+	for _, nic := range nics {
+		if nic.Attachment == nil || nic.Attachment.Status != ec2Types.AttachmentStatusAttached {
+			continue
+		}
+		id := aws.ToString(nic.Attachment.InstanceId)
+		if id == "" || (instanceID != "" && id != instanceID) {
+			continue
+		}
+		if nic.Attachment.DeviceIndex == nil || aws.ToString(nic.NetworkInterfaceId) == "" || aws.ToString(nic.PrivateIpAddress) == "" {
+			return fmt.Errorf("aws: incomplete ENI on %s", id)
+		}
+		eni := awsAttachedENI(nic)
+		// Preserve the generic EC2 parser's handling of delegated prefixes.
+		for _, prefix := range nic.Ipv4Prefixes {
+			ips, err := ipPkg.PrefixToIps(aws.ToString(prefix.Ipv4Prefix), 0)
+			if err != nil {
+				return fmt.Errorf("aws: invalid prefix on %s: %w", eni.NetworkInterfaceID, err)
+			}
+			for _, addr := range ips {
+				eni.PrivateIPAddresses = append(eni.PrivateIPAddresses, PrivateIP{PrivateIpAddress: addr})
+			}
+		}
+		visit(id, eni)
+	}
+	return nil
+}
+
+func awsAttachedENI(nic ec2Types.NetworkInterface) *ENI {
+	index := int(*nic.Attachment.DeviceIndex)
+	e := &ENI{NetworkInterfaceID: *nic.NetworkInterfaceId, Number: index, Primary: index == 0}
+	for _, p := range nic.PrivateIpAddresses {
+		addr := aws.ToString(p.PrivateIpAddress)
+		ip := PrivateIP{PrivateIpAddress: addr, Primary: p.Primary == nil || *p.Primary || addr == *nic.PrivateIpAddress}
+		if ip.PrivateIpAddress == "" {
+			continue
+		}
+		if a := p.Association; a != nil {
+			ip.AddressID = aws.ToString(a.AllocationId)
+			ip.PublicIP = aws.ToString(a.PublicIp)
+			if ip.AddressID == "" && ip.PublicIP == "" {
+				continue
+			}
+		}
+		e.PrivateIPAddresses = append(e.PrivateIPAddresses, ip)
+	}
+	return e
+}
+
 func (c *awsClient) GetInstances(ctx context.Context) (*ipamTypes.InstanceMap, error) {
-	raw, err := c.client.GetInstances(ctx, nil, nil)
+	dst := ipamTypes.NewInstanceMap()
+	err := c.forEachENI(ctx, "", func(id string, eni *ENI) {
+		dst.Update(id, ipamTypes.InterfaceRevision{Resource: eni})
+	})
 	if err != nil {
 		return nil, err
 	}
-	dst := ipamTypes.NewInstanceMap()
-	raw.ForeachInterface("", func(instanceID, _ string, rev ipamTypes.InterfaceRevision) error {
-		awsENI, ok := rev.Resource.(*awsTypes.ENI)
-		if !ok {
-			return nil
-		}
-		dst.Update(instanceID, ipamTypes.InterfaceRevision{Resource: convertAWSENI(awsENI)})
-		return nil
-	})
 	return dst, nil
 }
 
 func (c *awsClient) GetInstance(ctx context.Context, instanceID string) (*ipamTypes.Instance, error) {
-	raw, err := c.client.GetInstance(ctx, nil, nil, instanceID)
+	dst := &ipamTypes.Instance{Interfaces: make(map[string]ipamTypes.InterfaceRevision)}
+	err := c.forEachENI(ctx, instanceID, func(_ string, eni *ENI) {
+		dst.Interfaces[eni.NetworkInterfaceID] = ipamTypes.InterfaceRevision{Resource: eni}
+	})
 	if err != nil {
 		return nil, err
-	}
-	dst := &ipamTypes.Instance{Interfaces: make(map[string]ipamTypes.InterfaceRevision)}
-	for id, rev := range raw.Interfaces {
-		awsENI, ok := rev.Resource.(*awsTypes.ENI)
-		if !ok {
-			continue
-		}
-		dst.Interfaces[id] = ipamTypes.InterfaceRevision{Resource: convertAWSENI(awsENI)}
 	}
 	return dst, nil
 }

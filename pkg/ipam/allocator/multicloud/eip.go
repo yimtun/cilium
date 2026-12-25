@@ -119,17 +119,27 @@ func (a *AllocatorMultiCloud) NewEIPController(ctx context.Context, coreClient p
 		return nil, nil
 	}
 	ns, region, uin := os.Getenv("CILIUM_EIP_NAMESPACE"), os.Getenv("CILIUM_EIP_REGION"), os.Getenv("TENCENTCLOUD_UIN")
-	if len(validation.IsDNS1123Label(cluster))+len(validation.IsDNS1123Label(ns))+len(validation.IsDNS1123Label(region)) != 0 {
-		return nil, fmt.Errorf("set CILIUM_EIP_CLUSTER, CILIUM_EIP_NAMESPACE and CILIUM_EIP_REGION to DNS labels")
-	}
 	provider := os.Getenv("CILIUM_EIP_PROVIDER")
+	if len(validation.IsDNS1123Label(cluster))+len(validation.IsDNS1123Label(ns)) != 0 {
+		return nil, fmt.Errorf("set CILIUM_EIP_CLUSTER and CILIUM_EIP_NAMESPACE to DNS labels")
+	}
+	if provider == metadata.CloudProviderOpenStack {
+		// Keystone catalog regions are case-sensitive (e.g. RegionOne).
+		catalog := os.Getenv("OS_REGION_NAME")
+		if catalog == "" || (region != "" && region != catalog) {
+			return nil, fmt.Errorf("set OS_REGION_NAME and use the same OpenStack region for CILIUM_EIP_REGION")
+		}
+		region = catalog
+	} else if len(validation.IsDNS1123Label(region)) != 0 {
+		return nil, fmt.Errorf("set CILIUM_EIP_REGION to a DNS label")
+	}
 	switch provider {
 	case "", metadata.CloudProviderTencent:
 		provider = metadata.CloudProviderTencent
 		if _, err := strconv.ParseUint(uin, 10, 64); err != nil {
 			return nil, fmt.Errorf("set TENCENTCLOUD_UIN to the numeric account UIN")
 		}
-	case metadata.CloudProviderGCP, metadata.CloudProviderAliyun, metadata.CloudProviderAWS, metadata.CloudProviderAzure:
+	case metadata.CloudProviderGCP, metadata.CloudProviderAliyun, metadata.CloudProviderAWS, metadata.CloudProviderAzure, metadata.CloudProviderOpenStack:
 	default:
 		return nil, fmt.Errorf("unsupported EIP provider %s", provider)
 	}
@@ -140,6 +150,8 @@ func (a *AllocatorMultiCloud) NewEIPController(ctx context.Context, coreClient p
 	}
 	var api eipAPI
 	switch v := client.(type) {
+	case *openstackClient:
+		api = &openstackEIPs{openstackClient: v, cluster: cluster}
 	case *azureClient:
 		api = &azureEIPs{azureClient: v, cluster: cluster, region: region}
 	case *awsClient:

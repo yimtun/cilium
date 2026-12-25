@@ -55,10 +55,12 @@ type openstackClient struct {
 	region            string
 
 	// tokenMu guards the cached token and the endpoints discovered alongside it.
-	tokenMu    sync.Mutex
-	token      string
-	tokenExp   time.Time
-	neutronURL string
+	tokenMu        sync.Mutex
+	token          string
+	tokenExp       time.Time
+	neutronURL     string
+	scopedProject  string
+	endpointRegion string
 
 	// portMu serialises read-modify-write cycles on fixed_ips. PUT replaces the
 	// list wholesale, so two concurrent allocations against the same port would
@@ -129,6 +131,9 @@ type openstackCatalogEntry struct {
 
 type openstackTokenResponse struct {
 	Token struct {
+		Project struct {
+			ID string `json:"id"`
+		} `json:"project"`
 		ExpiresAt string                  `json:"expires_at"`
 		Catalog   []openstackCatalogEntry `json:"catalog"`
 	} `json:"token"`
@@ -189,7 +194,7 @@ func (c *openstackClient) authenticate(ctx context.Context) error {
 		return fmt.Errorf("openstack: decode token response: %w", err)
 	}
 
-	neutronURL := c.pickEndpoint(tr.Token.Catalog, "network")
+	neutronURL, endpointRegion := c.pickEndpoint(tr.Token.Catalog, "network")
 	if neutronURL == "" {
 		return fmt.Errorf("openstack: no network endpoint in service catalog")
 	}
@@ -201,6 +206,8 @@ func (c *openstackClient) authenticate(ctx context.Context) error {
 		exp = time.Now().Add(openstackTokenSkew * 2)
 	}
 
+	c.scopedProject = tr.Token.Project.ID
+	c.endpointRegion = endpointRegion
 	c.token = token
 	c.tokenExp = exp
 	c.neutronURL = strings.TrimRight(neutronURL, "/")
@@ -223,8 +230,8 @@ func domainRef(id, name string) map[string]string {
 // pickEndpoint prefers the public endpoint in the configured region, then any
 // public endpoint of that service. The region is best-effort because it may
 // hold an availability zone rather than a real catalog region.
-func (c *openstackClient) pickEndpoint(catalog []openstackCatalogEntry, svcType string) string {
-	var fallback string
+func (c *openstackClient) pickEndpoint(catalog []openstackCatalogEntry, svcType string) (string, string) {
+	var fallback, fallbackRegion string
 	for _, entry := range catalog {
 		if entry.Type != svcType {
 			continue
@@ -234,14 +241,14 @@ func (c *openstackClient) pickEndpoint(catalog []openstackCatalogEntry, svcType 
 				continue
 			}
 			if c.region != "" && ep.Region == c.region {
-				return ep.URL
+				return ep.URL, ep.Region
 			}
 			if fallback == "" {
-				fallback = ep.URL
+				fallback, fallbackRegion = ep.URL, ep.Region
 			}
 		}
 	}
-	return fallback
+	return fallback, fallbackRegion
 }
 
 // auth returns a valid token and the Neutron endpoint, refreshing if needed.
@@ -357,6 +364,7 @@ type openstackFixedIP struct {
 }
 
 type openstackPort struct {
+	ProjectID      string             `json:"project_id"`
 	ID             string             `json:"id"`
 	Name           string             `json:"name"`
 	NetworkID      string             `json:"network_id"`

@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 
 	"github.com/cilium/cilium/pkg/ipam"
@@ -56,6 +57,13 @@ func clientKeyFor(obj *v2.CiliumNode) (ClientKey, bool) {
 	// Azure IMDS can return mixed-case locations while EIP regions are lowercase.
 	if key.CloudProvider == metadata.CloudProviderAzure {
 		key.Region = strings.ToLower(key.Region)
+	}
+	// Nova metadata reports an availability zone, not the Keystone region.
+	// Use the same catalog selection as newOpenStackClient without mutating the CRD.
+	if key.CloudProvider == metadata.CloudProviderOpenStack {
+		if region := os.Getenv("OS_REGION_NAME"); region != "" {
+			key.Region = region
+		}
 	}
 	return key, key.CloudProvider != "" && key.CloudProvider != metadata.CloudProviderUnknown &&
 		(key.Region != "" || key.CloudProvider == metadata.CloudProviderOpenStack)
